@@ -18,8 +18,8 @@ from pathlib import Path
 
 from .classify import classify_permit
 from .normalize import (
-    address_key, extract_zip, join_address, normalize_material, normalize_zip, parse_date, parse_float,
-    parse_year,
+    address_key, extract_zip, is_attached, join_address, normalize_material, normalize_zip, owner_type,
+    parse_date, parse_flag, parse_float, parse_year,
 )
 
 # Permits in these states never happened (or were not built), so they are skipped.
@@ -86,6 +86,14 @@ PROPERTY_FIELDS: dict[str, list[str]] = {
     "owner_name": ["owner_name", "owner", "owner1", "ownername", "owner_name1", "py_owner_name"],
     "owner_address": ["owner_address", "mail_address", "mailing_address", "owner_mailing_address",
                       "owner_mail_address", "mail_addr", "owner_addr"],
+    "owner_city": ["owner_city", "mail_city", "mailing_city", "own_city", "owner_mail_city"],
+    "owner_state": ["owner_state", "mail_state", "mailing_state", "own_state", "owner_mail_state"],
+    "owner_zip": ["owner_zip", "mail_zip", "mailing_zip", "own_zipcd", "owner_zipcode", "mail_zipcode",
+                  "owner_mail_zip"],
+    "homestead": ["homestead", "homestead_exemption", "hmstd", "jv_hmstd", "owner_occupied",
+                  "owner_occ", "homestead_flag", "homestead_exempt"],
+    "lot_sqft": ["lot_sqft", "lot_size_sqft", "land_sqft", "lnd_sqfoot", "lot_area", "land_area_sqft",
+                 "lot_square_feet"],
     "land_use": ["land_use", "landuse", "property_class", "use_code", "prop_type", "property_type",
                  "class", "land_use_desc", "state_class", "use_desc"],
     "lat": ["latitude", "lat", "y", "point_y", "y_coord"],
@@ -300,6 +308,7 @@ def import_properties(conn: sqlite3.Connection, rows: Iterable[dict],
             continue
         lat, lon = _coords(row, mapping)
         zip_code = normalize_zip(_get(row, mapping, "zip")) or extract_zip(address)
+        lot = parse_float(_get(row, mapping, "lot_sqft"))
         year = parse_year(_get(row, mapping, "year_built"))
         if year is not None and year < 1800:
             year = None
@@ -309,6 +318,10 @@ def import_properties(conn: sqlite3.Connection, rows: Iterable[dict],
             _get(row, mapping, "owner_name"), _get(row, mapping, "owner_address"),
             _get(row, mapping, "land_use"), _clean_id(_get(row, mapping, "parcel_id")), county,
             normalize_material(_get(row, mapping, "roof_material")),
+            parse_flag(_get(row, mapping, "homestead")), owner_type(_get(row, mapping, "owner_name")),
+            _get(row, mapping, "owner_city"), _get(row, mapping, "owner_state"),
+            normalize_zip(_get(row, mapping, "owner_zip")) or None, lot,
+            is_attached(_get(row, mapping, "neighborhood"), lot),
         ))
         if len(batch) >= 5000:
             _flush_properties(conn, batch)
@@ -324,8 +337,9 @@ def _flush_properties(conn: sqlite3.Connection, batch: list) -> None:
     conn.executemany(
         """INSERT INTO properties (address_key, zip, address, city, state, lat, lon, year_built,
                neighborhood, carrier_route, owner_name, owner_address, land_use,
-               parcel_id, county, roof_material, from_permits)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+               parcel_id, county, roof_material, homestead, owner_type, owner_city, owner_state,
+               owner_zip, lot_sqft, attached, from_permits)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
            ON CONFLICT(address_key, zip) DO UPDATE SET
                address = COALESCE(excluded.address, address),
                city = COALESCE(excluded.city, city),
@@ -341,6 +355,14 @@ def _flush_properties(conn: sqlite3.Connection, batch: list) -> None:
                parcel_id = COALESCE(excluded.parcel_id, parcel_id),
                county = CASE WHEN excluded.county != '' THEN excluded.county ELSE county END,
                roof_material = COALESCE(excluded.roof_material, roof_material),
+               homestead = COALESCE(excluded.homestead, homestead),
+               owner_type = COALESCE(excluded.owner_type, owner_type),
+               owner_city = COALESCE(excluded.owner_city, owner_city),
+               owner_state = COALESCE(excluded.owner_state, owner_state),
+               owner_zip = COALESCE(excluded.owner_zip, owner_zip),
+               lot_sqft = COALESCE(excluded.lot_sqft, lot_sqft),
+               attached = CASE WHEN excluded.neighborhood IS NULL AND excluded.lot_sqft IS NULL
+                               THEN attached ELSE excluded.attached END,
                from_permits = 0""",
         batch,
     )

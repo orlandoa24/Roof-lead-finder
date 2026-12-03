@@ -235,6 +235,7 @@ def analyze(conn: sqlite3.Connection, settings: Settings) -> dict:
         rows,
     )
     conn.executemany("UPDATE properties SET year_built = ? WHERE id = ?", built_updates)
+    _count_owner_homes(conn)
     coverage = {county: start.isoformat() for county, start in starts.items()}
     db.set_meta(conn, "coverage", json.dumps(coverage))
     db.set_meta(conn, "coverage_start", min(coverage.values()) if coverage else None)
@@ -244,3 +245,12 @@ def analyze(conn: sqlite3.Connection, settings: Settings) -> dict:
     conn.commit()
     return {**match_stats, "properties": len(rows), "coverage": coverage,
             "coverage_start": min(coverage.values()) if coverage else None}
+
+
+def _count_owner_homes(conn: sqlite3.Connection) -> None:
+    """How many homes each owner name holds, to spot large landlords."""
+    rows = conn.execute("""SELECT owner_name, COUNT(*) FROM properties WHERE owner_name IS NOT NULL
+                           GROUP BY owner_name""").fetchall()
+    conn.execute("UPDATE properties SET owner_homes = NULL WHERE owner_name IS NULL")
+    conn.executemany("UPDATE properties SET owner_homes = ? WHERE owner_name = ?",
+                     ((n, name) for name, n in rows))

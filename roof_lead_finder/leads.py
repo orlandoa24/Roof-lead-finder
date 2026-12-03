@@ -16,6 +16,16 @@ from .config import Settings
 
 GROUP_BYS = ("grid", "zip", "neighborhood", "carrier_route", "county")
 TIERS = ("hot", "warm", "watch", "newer", "unknown")
+# Who owns the home: the owner lives there (Florida homestead exemption), lives
+# elsewhere (a rental or second home; mail goes to the owner's own address), or
+# a company / large landlord. "unknown" when the records don't say.
+OCCUPANCY = ("owner", "absentee", "company", "unknown")
+MAIL_OWNERS = ("owner", "absentee")      # default mailing list: people who own the roof
+BIG_LANDLORD_HOMES = 10                  # an owner name on this many homes is a rental company
+# An area where most homes are townhomes / villas usually has an HOA roof
+# program, and one mostly owned by companies is a commercial account.
+HOA_AREA_SHARE = 0.5
+COMPANY_AREA_SHARE = 0.5
 CONFIDENCE_WEIGHT = {"high": 1.0, "medium": 0.9, "low": 0.75}
 
 AREA_EXPR = {
@@ -97,6 +107,9 @@ class Filters:
     bbox: tuple[float, float, float, float] | None = None  # south, west, north, east
     # For homes in counties without permit data: minimum chance the roof is old.
     min_likelihood: float | None = None
+    # Owner kinds to include (see OCCUPANCY); homes with unknown occupancy are always kept.
+    occupancy: list[str] | None = None
+    skip_attached: bool = False
 
 
 _CALIBRATION_CACHE: dict = {}
@@ -155,6 +168,7 @@ def _homes_sql(params: Params, filters: Filters, area_expr: str | None = None,
         "old": params.old_roof_years,
         "new_year": params.today.year - params.new_construction_years,
         "recent": (params.today - timedelta(days=round(params.recent_reroof_years * 365.25))).isoformat(),
+        "big": BIG_LANDLORD_HOMES,
     }
     cases = []
     for i, (material, extra) in enumerate(sorted(params.material_extra_years.items())):
@@ -187,7 +201,13 @@ def _homes_sql(params: Params, filters: Filters, area_expr: str | None = None,
     inner = f"""
         SELECT p.id, p.address, p.city, p.state, p.zip, p.lat, p.lon, p.year_built, p.neighborhood,
                p.carrier_route, p.owner_name, p.owner_address, p.county, p.parcel_id, p.roof_material,
-               p.from_permits, e.last_roof_date, e.roof_year, e.roof_age, e.age_is_minimum,
+               p.from_permits, p.owner_city, p.owner_state, p.owner_zip, p.owner_homes,
+               COALESCE(p.attached, 0) AS attached,
+               CASE WHEN p.homestead = 1 THEN 'owner'
+                    WHEN p.owner_type = 'company' OR COALESCE(p.owner_homes, 0) >= :big THEN 'company'
+                    WHEN p.homestead = 0 THEN 'absentee'
+                    ELSE 'unknown' END AS occupancy,
+               e.last_roof_date, e.roof_year, e.roof_age, e.age_is_minimum,
                e.confidence, e.basis, e.roof_permits, e.grid_cell,
                :old + {extra_sql} AS threshold, {p_old_sql} AS p_old{area_col}
         FROM properties p JOIN roof_estimates e ON e.property_id = p.id {join_sql}
@@ -206,7 +226,12 @@ def _homes_sql(params: Params, filters: Filters, area_expr: str | None = None,
             (roof_age IS NOT NULL AND roof_age >= threshold) AS is_old,
             COALESCE(p_old, roof_age IS NOT NULL AND roof_age >= threshold) AS expected_old,
             (year_built IS NOT NULL AND year_built >= :new_year) AS is_new_build,
-            (last_roof_date IS NOT NULL AND last_roof_date >= :recent) AS recent_reroof
+            (last_roof_date IS NOT NULL AND last_roof_date >= :recent) AS recent_reroof,
+            -- Someone who decides about this roof gets the letter: the owner (at
+            -- their own mailing address), not a tenant, company or HOA.
+            (occupancy IN ('owner', 'absentee', 'unknown') AND NOT attached) AS mailable,
+            -- An EDDM piece reaches whoever lives there: useful only if that's the owner.
+            (occupancy IN ('owner', 'unknown') AND NOT attached) AS eddm_useful
         FROM ({inner}) h"""
     return sql, args
 
@@ -228,6 +253,11 @@ def query_homes(conn: sqlite3.Connection, params: Params, filters: Filters | Non
     if filters.min_likelihood:
         outer.append("(p_old IS NULL OR p_old >= :min_p)")
         args["min_p"] = filters.min_likelihood
+    if filters.occupancy:
+        kinds = [k for k in filters.occupancy if k in OCCUPANCY] + ["unknown"]
+        outer.append("occupancy IN (%s)" % ",".join(f"'{k}'" for k in kinds))
+    if filters.skip_attached:
+        outer.append("NOT attached")
     base = f"SELECT * FROM ({sql}) WHERE {' AND '.join(outer)}"
     total = conn.execute(f"SELECT COUNT(*) FROM ({base})", args).fetchone()[0]
     order_sql = "score DESC, address" if order == "score" else "score ASC, address"
@@ -235,17 +265,29 @@ def query_homes(conn: sqlite3.Connection, params: Params, filters: Filters | Non
     homes = []
     for r in rows:
         h = dict(r)
-        for flag in ("is_old", "is_new_build", "recent_reroof"):
+        for flag in ("is_old", "is_new_build", "recent_reroof", "attached", "mailable", "eddm_useful"):
             h[flag] = bool(h[flag])
         homes.append(h)
     return total, homes
 
 
-def recommend(old: int, homes: int, params: Params) -> str:
-    share = old / homes if homes else 0
-    if old and share >= params.eddm_cost_per_piece / params.addressed_cost_per_piece:
+def recommend(eddm_old: float, mail_old: float, homes: int, params: Params,
+              attached: int = 0, company: int = 0) -> str:
+    """How to mail an area.
+
+    ``eddm_old``: old roofs whose owner lives in the home (what an EDDM piece,
+    delivered to whoever lives there, can turn into a job). ``mail_old``: old
+    roofs an addressed letter can reach at the owner's own address.
+    """
+    if not homes:
+        return "Low priority"
+    if attached / homes >= HOA_AREA_SHARE:
+        return "HOA"
+    if company / homes >= COMPANY_AREA_SHARE:
+        return "Landlord-owned"
+    if eddm_old >= 1 and eddm_old / homes >= params.eddm_cost_per_piece / params.addressed_cost_per_piece:
         return "EDDM"
-    if old and share >= params.targeted_min_old_share:
+    if mail_old >= 1 and mail_old / homes >= params.targeted_min_old_share:
         return "Addressed list"
     return "Low priority"
 
@@ -260,6 +302,10 @@ def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
     args["min_homes"] = min_homes
     rows = conn.execute(f"""
         SELECT area, COUNT(*) AS homes, SUM(expected_old) AS old_roofs, SUM(p_old IS NOT NULL) AS estimated,
+               SUM(expected_old * eddm_useful) AS eddm_old, SUM(expected_old * mailable) AS mail_old,
+               SUM(occupancy = 'owner') AS owner_occ, SUM(occupancy = 'absentee') AS absentee,
+               SUM(occupancy = 'company') AS company, SUM(occupancy = 'unknown') AS occ_unknown,
+               SUM(attached) AS attached,
                SUM(tier = 'hot' AND p_old IS NULL) AS hot,
                SUM(is_new_build) AS new_builds, SUM(recent_reroof) AS recent_reroofs,
                SUM(roof_age IS NULL) AS unknown_age, AVG(roof_age) AS avg_age, AVG(score) AS avg_score,
@@ -283,6 +329,8 @@ def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
     areas = []
     for r in rows:
         n, old = r["homes"], round(r["old_roofs"] or 0)
+        eddm_old, mail_old = round(r["eddm_old"] or 0), round(r["mail_old"] or 0)
+        known = n - (r["occ_unknown"] or 0)
         split = lambda v: sorted(x for x in (v or "").split(",") if x)  # noqa: E731
         if group_by == "grid":
             bounds = cell_bounds(r["area"], params.grid_size_deg)
@@ -296,6 +344,7 @@ def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
             elif group_by == "county":
                 label = r["area"].title()
         eddm_cost = n * params.eddm_cost_per_piece
+        rec = recommend(r["eddm_old"] or 0, r["mail_old"] or 0, n, params, r["attached"] or 0, r["company"] or 0)
         areas.append({
             "id": r["area"],
             "label": label,
@@ -303,6 +352,15 @@ def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
             "old_roofs": old,
             "hot": r["hot"] or 0,
             "old_share": round(old / n, 3),
+            # Old roofs whose owner lives there: what an EDDM drop can reach.
+            "old_owner_occupied": eddm_old,
+            "old_owner_occupied_share": round(eddm_old / n, 3),
+            # Old roofs reachable by a letter to the owner's own address.
+            "mail_list": mail_old,
+            "owner_occupied_share": round((r["owner_occ"] or 0) / known, 3) if known else None,
+            "absentee_owned": r["absentee"] or 0,
+            "company_owned": r["company"] or 0,
+            "townhomes": r["attached"] or 0,
             "new_builds": r["new_builds"] or 0,
             "recent_reroofs": r["recent_reroofs"] or 0,
             "unknown_age": r["unknown_age"] or 0,
@@ -312,9 +370,9 @@ def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
             "avg_roof_age": round(r["avg_age"], 1) if r["avg_age"] is not None else None,
             "avg_score": round(r["avg_score"] or 0),
             "eddm_cost": round(eddm_cost, 2),
-            "eddm_cost_per_old_roof": round(eddm_cost / old, 2) if old else None,
-            "addressed_cost": round(old * params.addressed_cost_per_piece, 2),
-            "recommendation": recommend(old, n, params),
+            "eddm_cost_per_old_roof": round(eddm_cost / eddm_old, 2) if eddm_old else None,
+            "addressed_cost": round(mail_old * params.addressed_cost_per_piece, 2),
+            "recommendation": rec,
             "zips": split(r["zips"]),
             "carrier_routes": split(r["routes"]),
             "counties": split(r["counties"]),
@@ -322,7 +380,11 @@ def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
             "bounds": bounds,
             "center": [r["clat"], r["clon"]] if r["clat"] is not None else None,
         })
-    areas.sort(key=lambda a: (-a["old_share"], -a["old_roofs"], -(a["avg_roof_age"] or 0), a["id"]))
+    # Best first: areas where an old roof most often belongs to someone the mail reaches.
+    # HOA and landlord-owned areas go last: individual mail rarely sells those roofs.
+    areas.sort(key=lambda a: (a["recommendation"] in ("HOA", "Landlord-owned"),
+                              -(a["mail_list"] / a["homes"]), -a["mail_list"],
+                              -(a["avg_roof_age"] or 0), a["id"]))
     for rank, a in enumerate(areas, 1):
         a["rank"] = rank
     return areas
@@ -341,7 +403,10 @@ def summary(conn: sqlite3.Connection, params: Params, county: str | None = None)
                SUM(tier = 'hot' AND p_old IS NULL) AS hot_verified,
                SUM(tier = 'hot') AS hot, SUM(tier = 'warm') AS warm, SUM(tier = 'watch') AS watch,
                SUM(tier = 'newer') AS newer, SUM(tier = 'unknown') AS unknown,
-               SUM(confidence = 'low') AS low_conf
+               SUM(confidence = 'low') AS low_conf,
+               SUM(occupancy = 'owner') AS owner_occ, SUM(occupancy = 'absentee') AS absentee,
+               SUM(occupancy = 'company') AS company, SUM(attached) AS attached,
+               SUM(expected_old * mailable) AS mail_old
         FROM ({sql})""", args).fetchone()
     homes = r["homes"] or 0
     pwhere, pargs = ("WHERE county = ?", (county,)) if county else ("", ())
@@ -368,6 +433,11 @@ def summary(conn: sqlite3.Connection, params: Params, county: str | None = None)
                                             for b, x, p in calib["rows"] if x == 0]},
         "new_builds": r["new_builds"] or 0,
         "low_confidence": r["low_conf"] or 0,
+        "owner_occupied": r["owner_occ"] or 0,
+        "absentee_owned": r["absentee"] or 0,
+        "company_owned": r["company"] or 0,
+        "townhomes": r["attached"] or 0,
+        "old_mailable": round(r["mail_old"] or 0),
         "tiers": {t: r[t] or 0 for t in TIERS},
         "permits": sum(permit_counts.values()),
         "permit_categories": permit_counts,

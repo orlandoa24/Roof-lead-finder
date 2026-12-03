@@ -275,12 +275,16 @@ def _neighborhood(county: str, row: dict, names: dict[str, str]) -> str | None:
     return f"{COUNTIES[county]['name']} nbhd {code}" if code else None
 
 
-def _owner_address(row: dict) -> str | None:
+def _owner_street(row: dict) -> str | None:
     street = " ".join(x.strip() for x in (row.get("OWN_ADDR1"), row.get("OWN_ADDR2")) if x and x.strip())
-    city = ", ".join(x.strip() for x in (row.get("OWN_CITY"), row.get("OWN_STATE")) if x and x.strip())
-    zip_code = (row.get("OWN_ZIPCD") or "").strip()
-    text = ", ".join(x for x in (street, f"{city} {zip_code}".strip()) if x)
-    return text or None
+    return street or None
+
+
+def _number(value) -> float:
+    try:
+        return float(str(value or "").strip() or 0)
+    except ValueError:
+        return 0.0
 
 
 def nal_homes(county: str, files: dict[str, Path], use_codes: set[str]) -> Iterator[dict]:
@@ -306,7 +310,13 @@ def nal_homes(county: str, files: dict[str, Path], use_codes: set[str]) -> Itera
             "year_built": (row.get("ACT_YR_BLT") or "").strip(),
             "neighborhood": _neighborhood(county, row, names),
             "owner_name": (row.get("OWN_NAME") or "").strip() or None,
-            "owner_address": _owner_address(row),
+            "owner_address": _owner_street(row),
+            "owner_city": (row.get("OWN_CITY") or "").strip() or None,
+            "owner_state": (row.get("OWN_STATE") or "").strip() or None,
+            "owner_zip": (row.get("OWN_ZIPCD") or "").strip() or None,
+            # Florida's homestead exemption is only for the owner's permanent home.
+            "homestead": "1" if _number(row.get("JV_HMSTD")) > 0 else "0",
+            "lot_sqft": (row.get("LND_SQFOOT") or "").strip(),
             "land_use": "Mobile home" if row["DOR_UC"].strip() in MOBILE_HOME else "Single family",
             "roof_material": material.get(pid),
             "lat": lat,

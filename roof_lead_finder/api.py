@@ -14,14 +14,15 @@ from .analyze import analyze
 from .config import PROJECT_ROOT, Settings, load_settings
 from .export import areas_csv, leads_csv
 from .ingest import import_permits, import_properties, read_csv_bytes
-from .leads import GROUP_BYS, Filters, Params, query_homes, rank_areas, summary
+from .leads import GROUP_BYS, MAIL_OWNERS, Filters, Params, query_homes, rank_areas, summary
 
 WEB_DIR = PROJECT_ROOT / "web"
 MAX_MAP_POINTS = 8_000
 LEAD_FIELDS = ("id", "address", "city", "state", "zip", "lat", "lon", "year_built", "neighborhood",
                "carrier_route", "owner_name", "county", "roof_material", "last_roof_date", "roof_age",
                "age_is_minimum", "confidence", "basis", "tier", "score", "is_new_build", "roof_permits",
-               "p_old", "threshold")
+               "p_old", "threshold", "occupancy", "attached", "owner_address", "owner_city", "owner_state",
+               "owner_homes")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -53,6 +54,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def tiers_of(tiers: str | None) -> list[str]:
         return [t for t in (tiers or "").split(",") if t]
 
+    def owners_of(owners: str | None) -> list[str] | None:
+        """Owner kinds for a mailing list: default the owners, wherever they live; 'all' for everyone."""
+        if owners == "all":
+            return None
+        return tiers_of(owners) or list(MAIL_OWNERS)
+
     @app.get("/api/summary")
     def get_summary(old_years: int | None = None, county: str | None = None):
         p = params(old_years)
@@ -71,7 +78,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_homes(group_by: str | None = None, area: str | None = None, old_years: int | None = None,
                   min_age: float | None = None, tiers: str | None = None, county: str | None = None,
                   include_new_builds: bool = True, bbox: str | None = None, limit: int = 500,
-                  min_likelihood: float | None = None):
+                  min_likelihood: float | None = None, owners: str | None = "all",
+                  include_townhomes: bool = True):
         """Homes for the leads table, or for the map when ``bbox`` (s,w,n,e) is given."""
         check_group(group_by)
         p = params(old_years)
@@ -84,7 +92,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(400, "bbox must be south,west,north,east") from None
         f = Filters(county=county or None, group_by=group_by, area=area, min_age=min_age,
                     tiers=tiers_of(tiers), exclude_new_builds=not include_new_builds, bbox=box,
-                    min_likelihood=min_likelihood)
+                    min_likelihood=min_likelihood, occupancy=owners_of(owners),
+                    skip_attached=not include_townhomes)
         limit = max(1, min(limit, MAX_MAP_POINTS))
         with lock:
             total, rows = query_homes(conn, p, f, limit)
@@ -93,7 +102,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/export/leads.csv")
     def export_leads(group_by: str | None = None, area: str | None = None, old_years: int | None = None,
                      min_age: float | None = None, tiers: str | None = None, county: str | None = None,
-                     include_new_builds: bool = False, min_likelihood: float | None = None):
+                     include_new_builds: bool = False, min_likelihood: float | None = None,
+                     owners: str | None = None, include_townhomes: bool = False):
         check_group(group_by)
         p = params(old_years)
         tier_list = tiers_of(tiers)
@@ -101,7 +111,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tier_list = ["hot", "warm"]
         f = Filters(county=county or None, group_by=group_by, area=area, min_age=min_age,
                     tiers=tier_list, exclude_new_builds=not include_new_builds,
-                    min_likelihood=min_likelihood)
+                    min_likelihood=min_likelihood, occupancy=owners_of(owners),
+                    skip_attached=not include_townhomes)
         with lock:
             _, rows = query_homes(conn, p, f)
         name = "_".join(x for x in ("roof_leads", county, area) if x).replace(" ", "_").replace("/", "-")

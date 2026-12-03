@@ -187,6 +187,29 @@ defaults; tile and metal roofs get extra years via `material_extra_years`):
 
 Unpermitted reroofs happen, so treat ages as estimates and confirm on site.
 
+## Who gets the letter
+
+The person who decides on a roof is its owner, not a tenant, so the tool sorts each
+home's owner into one of these groups:
+
+| Owner | How it's known | Mailing list |
+|---|---|---|
+| **Lives there** | Florida homestead exemption (only for your permanent home) | Included |
+| **Lives elsewhere**: landlord, snowbird, second home | No homestead exemption | Included, mailed to the owner's own address |
+| **Company / large landlord** | LLC, LP, Inc… in the name, or the same owner on 10+ homes | Left out (these decide centrally) |
+| **Townhome / villa** | Subdivision named townhomes / villas / condo, or a lot under 3,000 sq ft | Left out: the HOA often replaces these roofs |
+
+The mailing list's first columns are the envelope: owner name and the owner's
+**mailing address**, so a letter about a rental goes to the landlord, never the
+tenant. The dashboard's "Mail to" menu and "include townhomes/villas" box change
+who's included.
+
+Areas are ranked on old roofs whose owner the mail can reach. Areas that are mostly
+townhomes get the plan **HOA** (pitch the association instead), and areas mostly
+owned by rental companies get **Landlord-owned**. Because EDDM reaches whoever lives
+in the home, it is only recommended where enough homes have an old roof *and* an
+owner who lives there.
+
 ## Planning the mailing
 
 - **EDDM (Every Door Direct Mail)** delivers to every address on a USPS carrier route,

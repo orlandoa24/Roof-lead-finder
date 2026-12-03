@@ -31,6 +31,8 @@
     tiers: new Set(["hot", "warm"]),
     includeNew: false,
     minChance: "0.25",
+    owners: "owner,absentee",
+    inclTownhomes: false,
     areas: [],
     summary: null,
   };
@@ -70,7 +72,17 @@
     tiers: [...state.tiers].join(","),
     include_new_builds: state.includeNew,
     min_likelihood: state.minChance,
+    owners: state.owners,
+    include_townhomes: state.inclTownhomes,
   });
+  const OWNER_LABELS = { owner: "Lives there", absentee: "Lives elsewhere", company: "Company / large landlord", unknown: "" };
+  const PLAN_NOTES = {
+    "EDDM": "Most homes here have an old roof and an owner who lives there: mail every door.",
+    "Addressed list": "Mail only the old-roof homes, addressed to each owner at their own mailing address.",
+    "HOA": "Mostly townhomes / villas: roofs are usually replaced by the HOA. Pitch the association instead of mailing owners.",
+    "Landlord-owned": "Mostly owned by rental companies: contact the company, not the residents.",
+    "Low priority": "Few old roofs whose owner you can reach.",
+  };
 
   // ---------- rendering ----------
   function renderKpis(s) {
@@ -82,6 +94,8 @@
       ["Homes tracked", fmt.format(s.homes), `${fmt.format(s.homes_from_assessor)} from property records`],
       [`Old roofs`, est + fmt.format(s.old_roofs), `${est}${pct(s.old_share)} of homes` +
         (s.estimated_homes ? " (partly estimated)" : "")],
+      ["Old roofs to mail", est + fmt.format(s.old_mailable ?? s.old_roofs),
+        "owner reachable: skips rental companies and HOA townhomes"],
       ["Hot leads, permit-verified", fmt.format(s.hot_verified ?? s.tiers.hot),
         `roof ${state.oldYears + 5}+ yrs old, no reroof on record`],
       ["New builds skipped", fmt.format(s.new_builds), `built in the last ${s.params.new_construction_years} yrs`],
@@ -122,13 +136,13 @@
       ? `<span><i class="dot hollow"></i>${t.label}</span>`
       : `<span><i class="dot" style="background:${tierColor(t.id)}"></i>${t.label}${t.note ? ` <span class="muted">(${t.note})</span>` : ""}</span>`);
     const shade = state.groupBy === "grid"
-      ? `<span><i class="swatch" style="background:${css("--area-hue")};opacity:.15"></i><i class="swatch" style="background:${css("--area-hue")};opacity:.55"></i>Grid shading: share of homes with old roofs</span>`
+      ? `<span><i class="swatch" style="background:${css("--area-hue")};opacity:.15"></i><i class="swatch" style="background:${css("--area-hue")};opacity:.55"></i>Grid shading: share of homes with an old roof to mail</span>`
       : "";
     $("#legend").innerHTML = dots.join("") + shade;
   }
 
   function planClass(rec) {
-    return rec === "EDDM" ? "eddm" : rec === "Addressed list" ? "list" : "low";
+    return rec === "EDDM" ? "eddm" : rec === "Addressed list" ? "list" : rec === "HOA" || rec === "Landlord-owned" ? "skip" : "low";
   }
 
   function renderAreas() {
@@ -136,7 +150,7 @@
     const tbody = $("#areasTable tbody");
     const be = state.eddmCost / state.addrCost;
     $("#areasHint").innerHTML = areas.length
-      ? `${fmt.format(areas.length)} areas, ranked by share of homes with old roofs. <b>EDDM</b> (mail every door on the route) beats an addressed list once ${pct(be)}+ of homes have old roofs at your rates. Click an area to see it on the map.`
+      ? `${fmt.format(areas.length)} areas, ranked by how many homes have an old roof <i>and</i> an owner your mail can reach. <b>EDDM</b> (every door on the route, so tenants get it too) beats an addressed list once ${pct(be)}+ of homes have an old roof and an owner who lives there. Addressed letters go to each owner's own mailing address. Click an area to see it on the map.`
       : "";
     if (!areas.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty">No areas with at least ${state.minHomes} homes. Lower “Min homes per area”${state.groupBy !== "grid" ? " or group by map grid" : ""}.</td></tr>`;
@@ -145,7 +159,9 @@
     tbody.innerHTML = areas.slice(0, 300).map((a) => {
       const sub = [state.groupBy !== "zip" ? a.zips.slice(0, 3).join(", ") : "",
         state.groupBy === "grid" || state.groupBy === "neighborhood" ? title(a.cities[0]) : "",
-        state.county ? "" : a.counties.map(title).join(", ")].filter(Boolean).join(" · ");
+        state.county ? "" : a.counties.map(title).join(", "),
+        a.new_builds ? `${fmt.format(a.new_builds)} new builds` : "",
+        a.townhomes ? `${fmt.format(a.townhomes)} townhomes/villas` : ""].filter(Boolean).join(" · ");
       const est = a.estimated_homes > 0;
       return `<tr data-id="${esc(a.id)}" class="${a.id === state.area ? "selected" : ""}">
         <td class="muted">${a.rank}</td>
@@ -153,9 +169,9 @@
         <td class="num">${fmt.format(a.homes)}</td>
         <td class="num"><div>${est ? '<span class="est" title="Estimated: no permit data">~</span>' : ""}${fmt.format(a.old_roofs)} <span class="muted">(${pct(a.old_share)})</span></div>
           <div class="bar" title="${pct(a.old_share)} old roofs"><i style="width:${a.old_share * 100}%"></i></div></td>
-        <td class="num">${fmt.format(a.new_builds)}</td>
+        <td class="num" title="${fmt.format(a.absentee_owned)} owners live elsewhere, ${fmt.format(a.company_owned)} company-owned">${a.owner_occupied_share == null ? "—" : pct(a.owner_occupied_share)}</td>
         <td class="num">${money(a.eddm_cost_per_old_roof)}</td>
-        <td><span class="plan ${planClass(a.recommendation)}">${esc(a.recommendation)}</span></td>
+        <td><span class="plan ${planClass(a.recommendation)}" title="${esc(PLAN_NOTES[a.recommendation] || "")}">${esc(a.recommendation)}</span></td>
       </tr>`;
     }).join("");
   }
@@ -168,9 +184,9 @@
       if (!a.bounds) continue;
       L.rectangle(a.bounds, {
         renderer, color: hue, weight: 0.4, opacity: 0.3,
-        fillColor: hue, fillOpacity: 0.04 + a.old_share * 0.6,
+        fillColor: hue, fillOpacity: 0.04 + (a.mail_list / a.homes) * 0.6,
       })
-        .bindTooltip(`<b>${esc(title(a.label))}</b><br>${a.estimated_homes ? "~" : ""}${fmt.format(a.old_roofs)} of ${fmt.format(a.homes)} homes have old roofs (${pct(a.old_share)})<br>${esc(a.recommendation)}`, { sticky: true })
+        .bindTooltip(`<b>${esc(title(a.label))}</b><br>${a.estimated_homes ? "~" : ""}${fmt.format(a.old_roofs)} of ${fmt.format(a.homes)} homes have old roofs (${pct(a.old_share)})<br>${a.estimated_homes ? "~" : ""}${fmt.format(a.mail_list)} to mail to their owners · ${a.owner_occupied_share == null ? "" : `${pct(a.owner_occupied_share)} owner-occupied`}<br>${esc(a.recommendation)}`, { sticky: true })
         .on("click", () => selectArea(a.id, true))
         .addTo(areaLayer);
     }
@@ -182,8 +198,18 @@
 
   function homeTooltip(h) {
     const chance = h.p_old == null ? "" : `<br>Chance roof is old: ${pct(h.p_old)} (no permit data here)`;
+    const owner = h.occupancy && h.occupancy !== "unknown" ? `<br>Owner: ${esc(ownerText(h))}` : "";
     return `<b>${esc(h.address)}</b><br>Roof age: ${ageText(h)} · ${esc(tierLabel(h.tier))}` +
-      `${h.roof_material ? ` · ${esc(h.roof_material)}` : ""}${chance}<br><span>${esc(h.basis || "")}</span>`;
+      `${h.roof_material ? ` · ${esc(h.roof_material)}` : ""}${chance}${owner}<br><span>${esc(h.basis || "")}</span>`;
+  }
+
+  function ownerText(h) {
+    let t = OWNER_LABELS[h.occupancy] || "";
+    if (h.occupancy === "absentee" && (h.owner_city || h.owner_state)) {
+      t += ` (${[title(h.owner_city), h.owner_state].filter(Boolean).join(", ")})`;
+    }
+    if (h.attached) t += (t ? " · " : "") + "townhome/villa";
+    return t;
   }
 
   async function loadMapHomes() {
@@ -227,9 +253,9 @@
     const shown = data.homes.length;
     $("#leadsHint").textContent = `${fmt.format(data.total)} homes match` +
       (data.total > shown ? ` (showing the top ${fmt.format(shown)}; the CSV has all of them)` : "") +
-      ". Sorted by lead score: older roof, stronger evidence and (where there is no permit data) a higher chance the roof is really old score higher.";
+      ". Sorted by lead score: older roof, stronger evidence and (where there is no permit data) a higher chance the roof is really old score higher. The CSV addresses each letter to the owner at their own mailing address, so rentals reach the landlord, not the tenant.";
     if (!shown) {
-      tbody.innerHTML = `<tr><td colspan="10" class="empty">No homes match these filters.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11" class="empty">No homes match these filters.</td></tr>`;
       return;
     }
     tbody.innerHTML = data.homes.map((h) => `<tr>
@@ -241,6 +267,7 @@
       <td class="muted">${esc(h.basis || "")}${h.confidence ? ` · ${esc(h.confidence)} confidence` : ""}</td>
       <td class="num">${h.year_built ?? "—"}</td>
       <td class="muted">${esc(h.roof_material || "")}</td>
+      <td>${esc(ownerText(h))}</td>
       <td class="muted">${esc(title(h.neighborhood || ""))}</td></tr>`).join("");
   }
 
@@ -339,6 +366,8 @@
   bindControl("#addrCost", "addrCost", parseFloat);
   $("#inclNew").addEventListener("change", (e) => { state.includeNew = e.target.checked; loadLeads().catch(showError); });
   $("#minChance").addEventListener("change", (e) => { state.minChance = e.target.value; loadLeads().catch(showError); });
+  $("#owners").addEventListener("change", (e) => { state.owners = e.target.value; loadLeads().catch(showError); });
+  $("#inclTownhomes").addEventListener("change", (e) => { state.inclTownhomes = e.target.checked; loadLeads().catch(showError); });
   $("#clearArea").addEventListener("click", () => { state.area = null; selectArea(null); });
   $("#areasTable tbody").addEventListener("click", (e) => {
     const tr = e.target.closest("tr[data-id]");

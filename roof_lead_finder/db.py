@@ -25,6 +25,14 @@ CREATE TABLE IF NOT EXISTS properties (
     parcel_id       TEXT,
     county          TEXT NOT NULL DEFAULT '',
     roof_material   TEXT,
+    homestead       INTEGER,  -- 1: owner lives here (homestead exemption), 0: doesn't
+    owner_type      TEXT,     -- person / company
+    owner_city      TEXT,
+    owner_state     TEXT,
+    owner_zip       TEXT,
+    owner_homes     INTEGER,  -- homes with this owner name, set by analyze
+    lot_sqft        REAL,
+    attached        INTEGER,  -- likely townhome / villa
     UNIQUE (address_key, zip)
 );
 CREATE INDEX IF NOT EXISTS idx_properties_key ON properties(address_key);
@@ -78,6 +86,14 @@ MIGRATIONS = [
     ("properties", "parcel_id", "TEXT"),
     ("properties", "county", "TEXT NOT NULL DEFAULT ''"),
     ("properties", "roof_material", "TEXT"),
+    ("properties", "homestead", "INTEGER"),
+    ("properties", "owner_type", "TEXT"),
+    ("properties", "owner_city", "TEXT"),
+    ("properties", "owner_state", "TEXT"),
+    ("properties", "owner_zip", "TEXT"),
+    ("properties", "owner_homes", "INTEGER"),
+    ("properties", "lot_sqft", "REAL"),
+    ("properties", "attached", "INTEGER"),
     ("permits", "parcel_id", "TEXT"),
     ("permits", "county", "TEXT NOT NULL DEFAULT ''"),
     ("permits", "status", "TEXT"),
@@ -88,6 +104,7 @@ INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_properties_parcel ON properties(county, parcel_id);
 CREATE INDEX IF NOT EXISTS idx_properties_county ON properties(county);
 CREATE INDEX IF NOT EXISTS idx_properties_zip ON properties(zip);
+CREATE INDEX IF NOT EXISTS idx_properties_owner ON properties(owner_name);
 CREATE INDEX IF NOT EXISTS idx_permits_parcel ON permits(county, parcel_id);
 CREATE INDEX IF NOT EXISTS idx_permits_property ON permits(property_id);
 CREATE INDEX IF NOT EXISTS idx_estimates_grid ON roof_estimates(grid_cell);

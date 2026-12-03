@@ -62,7 +62,8 @@
         <table id="areasTable">
           <thead><tr>
             <th>#</th><th>Area</th><th class="num">Homes</th><th class="num">Old roofs</th>
-            <th class="num">New builds</th><th class="num">$ per old roof (EDDM)</th><th>Plan</th>
+            <th class="num" title="Share of homes where the owner lives there (Florida homestead exemption)">Owner lives there</th>
+            <th class="num" title="EDDM cost per old roof whose owner lives there">$ per old roof (EDDM)</th><th>Plan</th>
           </tr></thead>
           <tbody></tbody>
         </table>
@@ -83,6 +84,13 @@
         <fieldset id="tierFilter" class="tiers">
           <legend class="visually-hidden">Roof tiers to include</legend>
         </fieldset>
+        <label class="check" title="Who gets a letter. Letters always go to the owner's own mailing address, so tenants don't get them.">Mail to
+          <select id="owners">
+            <option value="owner,absentee" selected>Owners (live there or elsewhere)</option>
+            <option value="owner">Only owners who live there</option>
+            <option value="all">Everyone, incl. companies</option>
+          </select></label>
+        <label class="check" title="Townhome and villa roofs are often replaced by the HOA"><input type="checkbox" id="inclTownhomes"> include townhomes/villas</label>
         <label class="check"><input type="checkbox" id="inclNew"> include new builds</label>
         <label class="check" title="Only applies to counties without permit data">Min. chance old
           <select id="minChance">
@@ -100,7 +108,7 @@
         <thead><tr>
           <th>Address</th><th>ZIP</th><th class="num">Roof age</th><th>Tier</th>
           <th class="num">Chance old</th><th class="num">Score</th><th>How estimated</th>
-          <th class="num">Built</th><th>Roof</th><th>Neighborhood</th>
+          <th class="num">Built</th><th>Roof</th><th>Owner</th><th>Neighborhood</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -111,7 +119,8 @@
     Roof ages are estimates from permit records: unpermitted reroofs happen, so confirm before quoting.
     Ages marked “≥” are minimums, as the permit records only go back so far. Counts marked “~” are
     estimates for counties without permit data, based on how often homes of the same age were reroofed
-    in counties that have it.
+    in counties that have it. “Owner lives there” comes from Florida's homestead exemption; snowbirds and
+    recent buyers may show as living elsewhere, and their letters go to their mailing address.
   </footer>
 </div>
 

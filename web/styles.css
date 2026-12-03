@@ -121,6 +121,8 @@ td.num, th.num { text-align: right; }
 .plan.list::before { content: "●"; color: var(--tier-warm); }
 .plan.low::before { content: "○"; color: var(--text-secondary); }
 .plan.low { color: var(--text-secondary); font-weight: 500; }
+.plan.skip::before { content: "◇"; color: var(--text-secondary); }
+.plan.skip { color: var(--text-secondary); font-weight: 600; }
 
 .tier { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
 .leads { margin-top: 12px; }

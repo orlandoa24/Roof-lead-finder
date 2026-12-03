@@ -108,6 +108,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--area", help="area id from the 'areas' command")
     p.add_argument("--county")
     p.add_argument("--include-new-builds", action="store_true")
+    p.add_argument("--owners", default="owner,absentee",
+                   help="owner kinds to include: owner (lives there), absentee (lives elsewhere), "
+                        "company, or 'all' (default: owner,absentee)")
+    p.add_argument("--include-townhomes", action="store_true",
+                   help="also include townhomes / villas, whose roofs are often the HOA's")
 
     p = sub.add_parser("serve", help="start the web dashboard")
     p.add_argument("--host", default="127.0.0.1")
@@ -184,16 +189,19 @@ def main(argv: list[str] | None = None) -> None:
         if args.csv:
             Path(args.csv).write_text(areas_csv(areas))
             print(f"Wrote {len(areas)} areas to {args.csv}")
-        print(f"{'#':>3}  {'Area':<34} {'Homes':>6} {'Old':>5} {'Old %':>6} {'New':>5}  Recommendation")
+        print(f"{'#':>3}  {'Area':<34} {'Homes':>6} {'Old':>5} {'To mail':>7} {'Owner-occ':>9}  Recommendation")
         for a in areas[: args.top]:
+            occ = f"{a['owner_occupied_share']:.0%}" if a["owner_occupied_share"] is not None else "-"
             print(f"{a['rank']:>3}  {str(a['label'])[:34]:<34} {a['homes']:>6} {a['old_roofs']:>5} "
-                  f"{a['old_share']:>6.0%} {a['new_builds']:>5}  {a['recommendation']}")
+                  f"{a['mail_list']:>7} {occ:>9}  {a['recommendation']}")
     elif args.cmd == "leads":
         params = Params.from_settings(settings, old_roof_years=args.old_years)
         tiers = None if args.min_age is not None else ["hot", "warm"]
         _, leads = query_homes(conn, params, Filters(
             county=args.county, group_by=args.group_by, area=args.area, min_age=args.min_age,
-            tiers=tiers, exclude_new_builds=not args.include_new_builds))
+            tiers=tiers, exclude_new_builds=not args.include_new_builds,
+            occupancy=None if args.owners == "all" else [o for o in args.owners.split(",") if o],
+            skip_attached=not args.include_townhomes))
         Path(args.out).write_text(leads_csv(leads))
         print(f"Wrote {len(leads)} leads to {args.out}")
 

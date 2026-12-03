@@ -149,3 +149,58 @@ def normalize_material(value) -> str | None:
         if pattern.search(text):
             return name
     return "other"
+
+
+_TRUE = {"Y", "YES", "TRUE", "T", "H", "HX", "HOMESTEAD", "OWNER", "OWNER OCCUPIED"}
+_FALSE = {"N", "NO", "FALSE", "F", "NONE", "RENTAL", "NON-HOMESTEAD", "NON HOMESTEAD"}
+
+
+def parse_flag(value) -> int | None:
+    """Yes/no columns ('Y', 'TRUE', a non-zero amount) as 1 / 0, or None when blank."""
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    if not text:
+        return None
+    if text in _TRUE:
+        return 1
+    if text in _FALSE:
+        return 0
+    number = parse_float(text)
+    return None if number is None else int(number != 0)
+
+
+# Owner names that belong to a business rather than a person. Large rental
+# companies (Progress Residential, Invitation Homes, ...) own thousands of
+# Florida homes and decide on roofs centrally, so they aren't mail leads.
+_COMPANY = re.compile(
+    r"\b(LLC|L L C|INC|CORP|CORPORATION|COMPANY|COMPA|LP|LLLP|LLP|LTD|PROPERTIES|PROPERTY|"
+    r"HOLDINGS?|INVESTMENTS?|INVESTORS?|REIT|BORROWER|RENTALS?|REALTY|PARTNERS|PARTNERSHIP|"
+    r"BANK|FUND|VENTURES|ENTERPRISES|MANAGEMENT|MGMT|SFR|CAPITAL|ACQUISITIONS?|ASSOCIATION|"
+    r"ASSN|HOUSING AUTHORITY|HABITAT FOR HUMANITY|CHURCH|MINISTRIES|DEVELOPMENT|BUILDERS?|HOMEBUILDERS?)\b"
+)
+
+
+def owner_type(name: str | None) -> str | None:
+    """'company' or 'person' from an owner name; None when there is no name."""
+    if not name or not str(name).strip():
+        return None
+    text = re.sub(r"[^A-Z0-9 ]", " ", str(name).upper())
+    return "company" if _COMPANY.search(text) else "person"
+
+
+# Subdivision names of attached homes, where the roof is often the HOA's.
+_ATTACHED_NAME = re.compile(
+    r"\bTOWN\s?(HOMES?|HOUSES?)\b|\bTWNHS\b|\bTWNHMS?\b|\bVILLAS?\b|\bCONDO|\bCOACH\s?HOMES?\b|"
+    r"\bPATIO\s?HOMES?\b|\bPAIRED\b|\bDUPLEX|\bZERO\s?LOT\b|\bQUADS?\b|\bTRIPLEX"
+)
+ATTACHED_MAX_LOT_SQFT = 3000
+
+
+def is_attached(neighborhood: str | None, lot_sqft: float | None) -> int:
+    """1 for a likely townhome / villa: an attached-home subdivision name or a very small lot."""
+    if neighborhood and _ATTACHED_NAME.search(str(neighborhood).upper()):
+        return 1
+    if lot_sqft and 0 < lot_sqft < ATTACHED_MAX_LOT_SQFT:
+        return 1
+    return 0

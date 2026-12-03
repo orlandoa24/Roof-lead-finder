@@ -12,7 +12,9 @@ from roof_lead_finder.export import leads_csv
 from roof_lead_finder.ingest import detect_mapping, import_permits, import_properties
 from roof_lead_finder import leads as leads_mod
 from roof_lead_finder.leads import Filters, Params, grid_cell, query_homes, rank_areas, summary, tier_for
-from roof_lead_finder.normalize import address_key, normalize_material, normalize_zip, parse_date
+from roof_lead_finder.normalize import (
+    address_key, is_attached, normalize_material, normalize_zip, owner_type, parse_date, parse_flag,
+)
 from roof_lead_finder.sources.census_geocoder import parse_response
 
 TODAY = date(2026, 6, 1)
@@ -345,3 +347,98 @@ def test_tile_roofs_get_a_longer_threshold(conn):
     homes = {h["roof_material"]: h for h in all_homes(conn, Params.from_settings(s))}
     assert homes["tile"]["threshold"] == 25 and not homes["tile"]["is_old"]
     assert homes["shingle"]["threshold"] == 15 and homes["shingle"]["is_old"]
+
+
+# ---------- owners: who gets the letter ----------
+
+@pytest.mark.parametrize("name, kind", [
+    ("SMITH JOHN & MARY", "person"),
+    ("JONES FAMILY TRUST", "person"),
+    ("PROGRESS RESIDENTIAL BORROWER", "company"),
+    ("IH6 PROPERTY FLORIDA LP", "company"),
+    ("SUNSHINE RENTALS LLC", "company"),
+    ("", None),
+])
+def test_owner_type(name, kind):
+    assert owner_type(name) == kind
+
+
+def test_attached_and_flags():
+    assert is_attached("LEXINGTON TOWNHOMES", 5000) == 1
+    assert is_attached("SPANISH POINT VILLAS", None) == 1
+    assert is_attached("VILLAGE GREEN", 9000) == 0
+    assert is_attached("OAK HOLLOW", 2200) == 1          # tiny lot: attached
+    assert [parse_flag(v) for v in ("Y", "N", "50000", "0", "", None)] == [1, 0, 1, 0, None, None]
+
+
+def owner_rows():
+    base = {"SITUS_ZIP": "34232", "YEAR_BUILT": "1990", "SUBDIVISION": "PALM ACRES",
+            "Latitude": "27.3", "Longitude": "-82.5", "Lot SqFt": "8000"}
+    rows = [
+        # Owner lives there.
+        dict(base, SITUS_ADDRESS="1 Palm Dr", OWNER_NAME="DOE JANE", HOMESTEAD="Y",
+             MAIL_ADDRESS="1 PALM DR", MAIL_CITY="SARASOTA", MAIL_STATE="FL", MAIL_ZIP="34232"),
+        # Landlord living in Ohio: the letter goes to Ohio.
+        dict(base, SITUS_ADDRESS="2 Palm Dr", OWNER_NAME="ROE RICHARD", HOMESTEAD="N",
+             MAIL_ADDRESS="77 LAKE RD", MAIL_CITY="DAYTON", MAIL_STATE="OH", MAIL_ZIP="45402"),
+        # Rental company.
+        dict(base, SITUS_ADDRESS="3 Palm Dr", OWNER_NAME="SUNSHINE RENTALS LLC", HOMESTEAD="N",
+             MAIL_ADDRESS="PO BOX 1", MAIL_CITY="DALLAS", MAIL_STATE="TX", MAIL_ZIP="75201"),
+        # Townhome: the HOA likely owns the roof decision.
+        dict(base, SITUS_ADDRESS="4 Palm Dr", OWNER_NAME="POE ANN", HOMESTEAD="Y", **{"Lot SqFt": "2100"}),
+    ]
+    return rows
+
+
+def test_mailing_list_goes_to_owners(conn):
+    s = settings()
+    import_properties(conn, owner_rows(), county="sarasota")
+    analyze(conn, s)
+    params = Params.from_settings(s)
+    everyone = {h["address"]: h for h in all_homes(conn, params)}
+    assert everyone["1 Palm Dr"]["occupancy"] == "owner"
+    assert everyone["2 Palm Dr"]["occupancy"] == "absentee"
+    assert everyone["3 Palm Dr"]["occupancy"] == "company"
+    assert everyone["4 Palm Dr"]["attached"]
+
+    leads = all_homes(conn, params, occupancy=["owner", "absentee"], skip_attached=True)
+    assert {h["address"] for h in leads} == {"1 Palm Dr", "2 Palm Dr"}
+    text = leads_csv(leads)
+    assert "77 LAKE RD,DAYTON,OH,45402,2 Palm Dr" in text      # envelope: the owner's own address
+    assert "Lives elsewhere" in text
+
+    only_residents = all_homes(conn, params, occupancy=["owner"], skip_attached=True)
+    assert [h["address"] for h in only_residents] == ["1 Palm Dr"]
+
+
+def test_big_landlords_count_as_companies(conn):
+    s = settings()
+    rows = [{"SITUS_ADDRESS": f"{i} Elm St", "SITUS_ZIP": "34232", "YEAR_BUILT": "1990",
+             "OWNER_NAME": "SMITH JOHN", "HOMESTEAD": "N"} for i in range(1, 12)]
+    import_properties(conn, rows)
+    analyze(conn, s)
+    homes = all_homes(conn, Params.from_settings(s))
+    assert {h["occupancy"] for h in homes} == {"company"}
+
+
+def test_area_recommendations_account_for_owners(conn):
+    s = settings()
+    rows = []
+    for i in range(10):   # Old roofs, all lived in by owners: EDDM.
+        rows.append({"SITUS_ADDRESS": f"{i} Oak St", "SITUS_ZIP": "34232", "YEAR_BUILT": "1990",
+                     "SUBDIVISION": "OWNERS GLEN", "OWNER_NAME": f"OWNER {i}", "HOMESTEAD": "Y"})
+    for i in range(10):   # Same roofs, but a townhome community: HOA.
+        rows.append({"SITUS_ADDRESS": f"{i} Bay Ct", "SITUS_ZIP": "34232", "YEAR_BUILT": "1990",
+                     "SUBDIVISION": "BAYSIDE TOWNHOMES", "OWNER_NAME": f"TH OWNER {i}", "HOMESTEAD": "Y"})
+    for i in range(10):   # Same roofs, all rentals: addressed letters to the landlords.
+        rows.append({"SITUS_ADDRESS": f"{i} Pine Rd", "SITUS_ZIP": "34232", "YEAR_BUILT": "1990",
+                     "SUBDIVISION": "PINE RENTALS", "OWNER_NAME": f"LANDLORD {i}", "HOMESTEAD": "N",
+                     "MAIL_ADDRESS": "1 MAIN ST", "MAIL_CITY": "TAMPA", "MAIL_STATE": "FL", "MAIL_ZIP": "33601"})
+    import_properties(conn, rows)
+    analyze(conn, s)
+    areas = {a["id"]: a for a in rank_areas(conn, Params.from_settings(s), "neighborhood", min_homes=1)}
+    assert areas["OWNERS GLEN"]["recommendation"] == "EDDM"
+    assert areas["BAYSIDE TOWNHOMES"]["recommendation"] == "HOA"
+    assert areas["PINE RENTALS"]["recommendation"] == "Addressed list"
+    assert areas["PINE RENTALS"]["old_owner_occupied"] == 0 and areas["PINE RENTALS"]["mail_list"] == 10
+    assert areas["BAYSIDE TOWNHOMES"]["rank"] == 3

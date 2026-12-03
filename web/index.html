@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Roof Lead Finder</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="viz-root">
+  <header class="topbar">
+    <div>
+      <h1>Roof Lead Finder</h1>
+      <p class="sub" id="dataStatus">Loading…</p>
+    </div>
+    <div class="actions">
+      <button id="importBtn" class="btn">Import data</button>
+      <button id="demoBtn" class="btn ghost">Load demo data</button>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis" aria-label="Summary"></section>
+
+  <section class="controls" aria-label="Settings">
+    <label>Group areas by
+      <select id="groupBy">
+        <option value="grid">Map grid (~500 m)</option>
+        <option value="zip">ZIP code</option>
+        <option value="neighborhood">Neighborhood / subdivision</option>
+        <option value="carrier_route">USPS carrier route</option>
+      </select>
+    </label>
+    <label>Old roof at
+      <span class="inline"><input id="oldYears" type="number" min="5" max="40" value="18"> yrs+</span>
+    </label>
+    <label>Min homes per area
+      <input id="minHomes" type="number" min="1" value="25">
+    </label>
+    <label>EDDM $/piece
+      <input id="eddmCost" type="number" step="0.01" min="0" value="0.25">
+    </label>
+    <label>Addressed $/piece
+      <input id="addrCost" type="number" step="0.01" min="0" value="0.45">
+    </label>
+  </section>
+
+  <main class="layout">
+    <section class="panel areas">
+      <div class="panel-head">
+        <h2>Best areas to mail</h2>
+        <a id="areasCsv" class="link" href="#">Download ranking (CSV)</a>
+      </div>
+      <p class="hint" id="areasHint"></p>
+      <div class="table-wrap">
+        <table id="areasTable">
+          <thead><tr>
+            <th>#</th><th>Area</th><th class="num">Homes</th><th class="num">Old roofs</th>
+            <th class="num">New builds</th><th class="num">$ per old roof (EDDM)</th><th>Plan</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel mapcol">
+      <div id="map" role="region" aria-label="Map of homes by estimated roof age"></div>
+      <div class="legend" id="legend"></div>
+    </section>
+  </main>
+
+  <section class="panel leads">
+    <div class="panel-head">
+      <h2 id="leadsTitle">Leads</h2>
+      <div class="lead-tools">
+        <fieldset id="tierFilter" class="tiers">
+          <legend class="visually-hidden">Roof tiers to include</legend>
+        </fieldset>
+        <label class="check"><input type="checkbox" id="inclNew"> include new builds</label>
+        <button id="clearArea" class="btn ghost small" hidden>Show all areas</button>
+        <a id="leadsCsv" class="btn" href="#">Download mailing list (CSV)</a>
+      </div>
+    </div>
+    <p class="hint" id="leadsHint"></p>
+    <div class="table-wrap tall">
+      <table id="leadsTable">
+        <thead><tr>
+          <th>Address</th><th>ZIP</th><th class="num">Roof age</th><th>Tier</th>
+          <th class="num">Score</th><th>How estimated</th><th class="num">Built</th><th>Area</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer class="foot">
+    Roof ages are estimates from permit records: unpermitted reroofs happen, so confirm before quoting.
+    Ages marked “≥” are minimums, as the permit records only go back so far.
+  </footer>
+</div>
+
+<dialog id="importDialog">
+  <form id="importForm" method="dialog">
+    <h2>Import data</h2>
+    <p class="hint">Upload CSV exports from your city or county open-data portal. Columns are detected
+      automatically; re-importing the same file updates records instead of duplicating them.</p>
+    <label class="radio"><input type="radio" name="kind" value="properties" checked>
+      <span><b>Properties</b>: county assessor / parcel export (address, year built, subdivision, owner)</span></label>
+    <label class="radio"><input type="radio" name="kind" value="permits">
+      <span><b>Building permits</b>: city permit export (address, issue date, type, description)</span></label>
+    <input type="file" name="file" accept=".csv,text/csv" required>
+    <pre id="importResult" class="result" hidden></pre>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" id="importClose">Close</button>
+      <button type="submit" class="btn" id="importSubmit">Import</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

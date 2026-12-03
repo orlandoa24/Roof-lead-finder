@@ -1,0 +1,10 @@
+{
+  "old_roof_years": 18,
+  "new_construction_years": 10,
+  "recent_reroof_years": 5,
+  "eddm_cost_per_piece": 0.25,
+  "addressed_cost_per_piece": 0.45,
+  "targeted_min_old_share": 0.20,
+  "permit_coverage_start": null,
+  "grid_size_deg": 0.0045
+}

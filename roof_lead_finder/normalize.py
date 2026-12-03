@@ -128,3 +128,24 @@ def parse_float(value) -> float | None:
         return float(str(value).replace("$", "").replace(",", "").strip())
     except ValueError:
         return None
+
+
+_MATERIALS = (
+    ("tile", re.compile(r"tile|clay|slate|terra", re.I)),
+    ("metal", re.compile(r"metal|galv|enamel|steel|alum|tin\b|standing seam|sheet mtl", re.I)),
+    ("flat", re.compile(r"built[\s-]?up|membrane|\btar\b|gravel|\broll\b|elastomer|tpo|epdm|modified|bitumen|concrete$|^concrete", re.I)),
+    ("shingle", re.compile(r"shingle|asphalt|fbrgls|fiberglass shingle|composition|comp\b|shake|cedar", re.I)),
+)
+
+
+def normalize_material(value) -> str | None:
+    """Group a roof-cover description into shingle / tile / metal / flat / other."""
+    if value is None or str(value).strip() == "":
+        return None
+    text = str(value).strip()
+    if text.lower() in ("none", "n/a", "na", "unknown"):
+        return None
+    for name, pattern in _MATERIALS:
+        if pattern.search(text):
+            return name
+    return "other"

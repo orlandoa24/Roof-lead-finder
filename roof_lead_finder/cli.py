@@ -12,7 +12,7 @@ from .analyze import analyze
 from .config import PROJECT_ROOT, load_settings
 from .export import areas_csv, leads_csv
 from .ingest import import_permits, import_properties, read_csv
-from .leads import GROUP_BYS, Params, filter_leads, load_homes, rank_areas
+from .leads import GROUP_BYS, Filters, Params, query_homes, rank_areas
 
 
 def _overrides(pairs: list[str] | None) -> dict:
@@ -49,8 +49,17 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("demo", help="load a fictional demo city (replaces all data)")
 
+    p = sub.add_parser("florida", help="download and load Florida counties from state and county "
+                                       "property appraiser data (e.g. sarasota,manatee,charlotte,desoto)")
+    p.add_argument("--counties", default="sarasota,manatee,charlotte,desoto")
+    p.add_argument("--include-mobile-homes", action="store_true",
+                   help="also load mobile homes (single-family homes only by default)")
+    p.add_argument("--raw-dir", help="where downloads are kept (default: data/raw)")
+    p.add_argument("--no-download", action="store_true", help="only use files already downloaded")
+
     p = sub.add_parser("import-permits", help="import a building-permit CSV")
     p.add_argument("csv")
+    p.add_argument("--county", default="", help="county these permits cover, e.g. sarasota")
     p.add_argument("--source", default=None, help="label for this dataset (default: file name)")
     p.add_argument("--map", action="append", metavar="FIELD=COLUMN",
                    help="force a column, e.g. --map issue_date='Issued Date'. "
@@ -58,6 +67,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("import-properties", help="import an assessor / parcel CSV")
     p.add_argument("csv")
+    p.add_argument("--county", default="", help="county these homes are in, e.g. sarasota")
     p.add_argument("--map", action="append", metavar="FIELD=COLUMN")
 
     p = sub.add_parser("fetch-socrata", help="download permits or parcels from a Socrata portal")
@@ -86,15 +96,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--group-by", choices=GROUP_BYS, default="grid")
     p.add_argument("--min-homes", type=int, default=25)
     p.add_argument("--old-years", type=int)
+    p.add_argument("--county")
     p.add_argument("--top", type=int, default=15)
     p.add_argument("--csv", help="write the full ranking to this CSV file")
 
     p = sub.add_parser("leads", help="export an addressed mailing list of old-roof homes")
     p.add_argument("--out", default="leads.csv")
     p.add_argument("--old-years", type=int)
-    p.add_argument("--min-age", type=float, help="default: the old-roof threshold")
+    p.add_argument("--min-age", type=float, help="default: homes in the hot and old-roof tiers")
     p.add_argument("--group-by", choices=GROUP_BYS)
     p.add_argument("--area", help="area id from the 'areas' command")
+    p.add_argument("--county")
     p.add_argument("--include-new-builds", action="store_true")
 
     p = sub.add_parser("serve", help="start the web dashboard")
@@ -122,11 +134,12 @@ def main(argv: list[str] | None = None) -> None:
         print("All data deleted.")
     elif args.cmd == "import-permits":
         result = import_permits(conn, read_csv(args.csv), source=args.source or Path(args.csv).stem,
-                                overrides=_overrides(args.map))
+                                overrides=_overrides(args.map), county=args.county.lower())
         _print(result)
         _print({"analysis": analyze(conn, settings)})
     elif args.cmd == "import-properties":
-        result = import_properties(conn, read_csv(args.csv), overrides=_overrides(args.map))
+        result = import_properties(conn, read_csv(args.csv), overrides=_overrides(args.map),
+                                   county=args.county.lower())
         _print(result)
         _print({"analysis": analyze(conn, settings)})
     elif args.cmd in ("fetch-socrata", "fetch-arcgis"):
@@ -147,11 +160,23 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "geocode":
         from .sources.census_geocoder import geocode_missing
         _print(geocode_missing(conn, args.city, args.state, args.limit))
+    elif args.cmd == "florida":
+        from .sources import florida
+        cfg = Path(args.config) if args.config else PROJECT_ROOT / "config.json"
+        if not cfg.exists():
+            cfg.write_text(json.dumps(florida.FLORIDA_SETTINGS, indent=2) + "\n")
+            print(f"Wrote Florida defaults to {cfg} (old roof: 15 yrs shingle, 25 tile, 30 metal).")
+            settings = load_settings(cfg)
+        raw = Path(args.raw_dir) if args.raw_dir else PROJECT_ROOT / "data" / "raw"
+        counties = [c.strip().lower() for c in args.counties.split(",") if c.strip()]
+        _print(florida.load_counties(conn, counties, raw, download=not args.no_download,
+                                     include_mobile_homes=args.include_mobile_homes))
+        _print({"analysis": analyze(conn, settings)})
     elif args.cmd == "analyze":
         _print(analyze(conn, settings))
     elif args.cmd == "areas":
         params = Params.from_settings(settings, old_roof_years=args.old_years)
-        areas = rank_areas(load_homes(conn, params), params, args.group_by, args.min_homes)
+        areas = rank_areas(conn, params, args.group_by, args.min_homes, args.county)
         if args.csv:
             Path(args.csv).write_text(areas_csv(areas))
             print(f"Wrote {len(areas)} areas to {args.csv}")
@@ -161,10 +186,10 @@ def main(argv: list[str] | None = None) -> None:
                   f"{a['old_share']:>6.0%} {a['new_builds']:>5}  {a['recommendation']}")
     elif args.cmd == "leads":
         params = Params.from_settings(settings, old_roof_years=args.old_years)
-        homes = load_homes(conn, params)
-        min_age = args.min_age if args.min_age is not None else params.old_roof_years
-        leads = filter_leads(homes, args.group_by, args.area, min_age,
-                             exclude_new_builds=not args.include_new_builds)
+        tiers = None if args.min_age is not None else ["hot", "warm"]
+        _, leads = query_homes(conn, params, Filters(
+            county=args.county, group_by=args.group_by, area=args.area, min_age=args.min_age,
+            tiers=tiers, exclude_new_builds=not args.include_new_builds))
         Path(args.out).write_text(leads_csv(leads))
         print(f"Wrote {len(leads)} leads to {args.out}")
 

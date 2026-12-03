@@ -10,15 +10,18 @@
     { id: "newer", label: "Newer roof", note: "" },
     { id: "unknown", label: "Unknown", note: "" },
   ];
+  const HOMES_MIN_ZOOM = 14;
   const tierColor = (t) => css(`--tier-${t}`);
   const tierLabel = (t) => TIERS.find((x) => x.id === t)?.label ?? t;
   const fmt = new Intl.NumberFormat();
   const money = (v) => (v == null ? "—" : `$${v.toFixed(2)}`);
   const pct = (v) => `${Math.round(v * 100)}%`;
+  const title = (s) => String(s ?? "").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
   const state = {
+    county: "",
     groupBy: "grid",
     oldYears: 18,
     minHomes: 25,
@@ -27,11 +30,13 @@
     area: null,
     tiers: new Set(["hot", "warm"]),
     includeNew: false,
+    minChance: "0.25",
     areas: [],
+    summary: null,
   };
 
   // ---------- map ----------
-  const map = L.map("map", { preferCanvas: true }).setView([39.5, -98.35], 4);
+  const map = L.map("map", { preferCanvas: true }).setView([27.2, -82.3], 9);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
     attribution: "&copy; OpenStreetMap contributors",
@@ -40,7 +45,8 @@
   const homeLayer = L.layerGroup().addTo(map);
   const selectLayer = L.layerGroup().addTo(map);
   const renderer = L.canvas({ padding: 0.3 });
-  let fittedOnce = false;
+  let fitPending = true;
+  let homesRequest = 0;
 
   function api(path, params = {}) {
     const q = new URLSearchParams();
@@ -52,7 +58,7 @@
     if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
     return r.json();
   }
-  const baseParams = () => ({ old_years: state.oldYears });
+  const baseParams = () => ({ old_years: state.oldYears, county: state.county });
   const areaParams = () => ({
     ...baseParams(), group_by: state.groupBy, min_homes: state.minHomes,
     eddm_cost: state.eddmCost, addressed_cost: state.addrCost,
@@ -63,25 +69,52 @@
     area: state.area,
     tiers: [...state.tiers].join(","),
     include_new_builds: state.includeNew,
+    min_likelihood: state.minChance,
   });
 
   // ---------- rendering ----------
   function renderKpis(s) {
-    const since = s.coverage_start ? s.coverage_start.slice(0, 4) : null;
+    const est = s.estimated_homes > 0 ? "~" : "";
     $("#dataStatus").textContent = s.homes
-      ? `${fmt.format(s.homes)} homes · ${fmt.format(s.permits)} permits${since ? ` since ${since}` : ""} · ages as of ${s.params.today}`
+      ? `${fmt.format(s.homes)} homes · ${fmt.format(s.permits)} permits · ages as of ${s.params.today}`
       : "No data yet";
-    const t = s.tiers;
     const tiles = [
       ["Homes tracked", fmt.format(s.homes), `${fmt.format(s.homes_from_assessor)} from property records`],
-      [`Old roofs (${state.oldYears}+ yrs)`, fmt.format(s.old_roofs), `${pct(s.old_share)} of homes`],
-      ["Hot leads", fmt.format(t.hot), `roof ${state.oldYears + 5}+ yrs old`],
-      ["New builds skipped", fmt.format(s.new_builds), "built in the last 10 yrs"],
-      ["Roof permits found", fmt.format((s.permit_categories.roof_replacement || 0)),
-        since ? `records start ${since}` : "no permits imported"],
+      [`Old roofs`, est + fmt.format(s.old_roofs), `${est}${pct(s.old_share)} of homes` +
+        (s.estimated_homes ? " (partly estimated)" : "")],
+      ["Hot leads, permit-verified", fmt.format(s.hot_verified ?? s.tiers.hot),
+        `roof ${state.oldYears + 5}+ yrs old, no reroof on record`],
+      ["New builds skipped", fmt.format(s.new_builds), `built in the last ${s.params.new_construction_years} yrs`],
+      ["Reroof permits found", fmt.format(s.permit_categories.roof_replacement || 0), permitNote(s)],
     ];
     $("#kpis").innerHTML = tiles.map(([l, v, n]) =>
       `<div class="kpi"><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="note">${esc(n)}</div></div>`).join("");
+  }
+
+  function permitNote(s) {
+    const covered = Object.keys(s.coverage || {});
+    if (state.county) {
+      return covered.includes(state.county) ? `in ${title(state.county)}` : `no permit data for ${title(state.county)}`;
+    }
+    return covered.length ? `in ${covered.map(title).join(", ")}` : "no permits imported";
+  }
+
+  function renderCoverage(s) {
+    const box = $("#coverage");
+    const counties = s.counties || [];
+    if (!counties.length) { box.hidden = true; return; }
+    const covered = counties.filter((c) => c.permits_since).map((c) => title(c.id));
+    const items = counties.map((c) => c.permits_since
+      ? `<li class="ok"><b>${esc(title(c.id))}</b> (${fmt.format(c.homes)} homes): reroof permits on record since ${c.permits_since.slice(0, 4)}, so roof ages are verified.</li>`
+      : `<li class="warn"><b>${esc(title(c.id))}</b> (${fmt.format(c.homes)} homes): no permit data. Old-roof counts are estimated${covered.length ? ` from how often homes of the same age were reroofed in ${esc(covered.join(", "))}` : ""}; individual homes show a “chance old”.</li>`);
+    box.innerHTML = `<b>Permit data by county</b><ul>${items.join("")}</ul>`;
+    box.hidden = false;
+    const sel = $("#county");
+    if (sel.options.length !== counties.length + 1) {
+      sel.innerHTML = `<option value="">All counties</option>` +
+        counties.map((c) => `<option value="${esc(c.id)}">${esc(title(c.id))}</option>`).join("");
+      sel.value = state.county;
+    }
   }
 
   function renderLegend() {
@@ -103,21 +136,22 @@
     const tbody = $("#areasTable tbody");
     const be = state.eddmCost / state.addrCost;
     $("#areasHint").innerHTML = areas.length
-      ? `Ranked by share of homes with old roofs. <b>EDDM</b> (mail every door on the route) beats an addressed list once ${pct(be)}+ of homes have old roofs at your rates. Click an area to see it on the map.`
+      ? `${fmt.format(areas.length)} areas, ranked by share of homes with old roofs. <b>EDDM</b> (mail every door on the route) beats an addressed list once ${pct(be)}+ of homes have old roofs at your rates. Click an area to see it on the map.`
       : "";
     if (!areas.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty">No areas with at least ${state.minHomes} homes. Lower “Min homes per area”${state.groupBy !== "grid" ? " or group by map grid" : ""}.</td></tr>`;
       return;
     }
     tbody.innerHTML = areas.slice(0, 300).map((a) => {
-      const sub = state.groupBy === "grid"
-        ? [a.neighborhoods[0], a.zips.join(", ")].filter(Boolean).join(" · ")
-        : a.zips.join(", ");
+      const sub = [state.groupBy !== "zip" ? a.zips.slice(0, 3).join(", ") : "",
+        state.groupBy === "grid" || state.groupBy === "neighborhood" ? title(a.cities[0]) : "",
+        state.county ? "" : a.counties.map(title).join(", ")].filter(Boolean).join(" · ");
+      const est = a.estimated_homes > 0;
       return `<tr data-id="${esc(a.id)}" class="${a.id === state.area ? "selected" : ""}">
         <td class="muted">${a.rank}</td>
-        <td><div>${esc(a.label)}</div><div class="muted">${esc(sub)}</div></td>
+        <td><div>${esc(title(a.label))}</div><div class="muted">${esc(sub)}</div></td>
         <td class="num">${fmt.format(a.homes)}</td>
-        <td class="num"><div>${fmt.format(a.old_roofs)} <span class="muted">(${pct(a.old_share)})</span></div>
+        <td class="num"><div>${est ? '<span class="est" title="Estimated: no permit data">~</span>' : ""}${fmt.format(a.old_roofs)} <span class="muted">(${pct(a.old_share)})</span></div>
           <div class="bar" title="${pct(a.old_share)} old roofs"><i style="width:${a.old_share * 100}%"></i></div></td>
         <td class="num">${fmt.format(a.new_builds)}</td>
         <td class="num">${money(a.eddm_cost_per_old_roof)}</td>
@@ -133,62 +167,81 @@
     for (const a of state.areas) {
       if (!a.bounds) continue;
       L.rectangle(a.bounds, {
-        renderer, color: hue, weight: 0.5, opacity: 0.35,
-        fillColor: hue, fillOpacity: 0.05 + a.old_share * 0.5,
+        renderer, color: hue, weight: 0.4, opacity: 0.3,
+        fillColor: hue, fillOpacity: 0.04 + a.old_share * 0.6,
       })
-        .bindTooltip(`<b>${esc(a.label)}</b><br>${fmt.format(a.old_roofs)} of ${fmt.format(a.homes)} homes have old roofs (${pct(a.old_share)})<br>${esc(a.recommendation)}`, { sticky: true })
+        .bindTooltip(`<b>${esc(title(a.label))}</b><br>${a.estimated_homes ? "~" : ""}${fmt.format(a.old_roofs)} of ${fmt.format(a.homes)} homes have old roofs (${pct(a.old_share)})<br>${esc(a.recommendation)}`, { sticky: true })
         .on("click", () => selectArea(a.id, true))
         .addTo(areaLayer);
     }
   }
 
-  function homeTooltip(h) {
-    const age = h.roof_age == null ? "unknown" : `${h.age_is_minimum ? "≥ " : ""}${h.roof_age} yrs`;
-    return `<b>${esc(h.address)}</b><br>Roof age: ${age} · ${esc(tierLabel(h.tier))}<br><span>${esc(h.basis || "")}</span>`;
+  function ageText(h) {
+    return h.roof_age == null ? "unknown" : `${h.age_is_minimum ? "≥ " : ""}${h.roof_age} yrs`;
   }
 
-  function renderHomes(homes) {
+  function homeTooltip(h) {
+    const chance = h.p_old == null ? "" : `<br>Chance roof is old: ${pct(h.p_old)} (no permit data here)`;
+    return `<b>${esc(h.address)}</b><br>Roof age: ${ageText(h)} · ${esc(tierLabel(h.tier))}` +
+      `${h.roof_material ? ` · ${esc(h.roof_material)}` : ""}${chance}<br><span>${esc(h.basis || "")}</span>`;
+  }
+
+  async function loadMapHomes() {
+    const req = ++homesRequest;
+    if (map.getZoom() < HOMES_MIN_ZOOM) {
+      homeLayer.clearLayers();
+      $("#mapNote").textContent = state.summary?.homes
+        ? "Zoom in further to see individual homes. Click a grid square or an area in the table to jump there." : "";
+      return;
+    }
+    const b = map.getBounds();
+    const data = await getJSON(api("/api/homes", {
+      ...baseParams(), include_new_builds: true, limit: 8000,
+      bbox: [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()].map((v) => v.toFixed(5)).join(","),
+    }));
+    if (req !== homesRequest) return;
     homeLayer.clearLayers();
-    const pts = [];
     // Lowest scores first, so old roofs are drawn on top where dots overlap.
-    for (const h of [...homes].reverse()) {
+    for (const h of [...data.homes].reverse()) {
       if (h.lat == null) continue;
-      pts.push([h.lat, h.lon]);
       const unknown = h.tier === "unknown";
+      const unverified = h.p_old != null;
       L.circleMarker([h.lat, h.lon], {
-        renderer, radius: 4.5, weight: unknown ? 1.5 : 1,
-        color: unknown ? tierColor("unknown") : css("--surface-1"),
-        fillColor: tierColor(h.tier), fillOpacity: unknown ? 0 : 0.95,
+        renderer, radius: 5, weight: unknown || unverified ? 1.5 : 1,
+        color: unknown ? tierColor("unknown") : unverified ? tierColor(h.tier) : css("--surface-1"),
+        fillColor: tierColor(h.tier),
+        fillOpacity: unknown ? 0 : unverified ? 0.35 : 0.95,
       }).bindTooltip(homeTooltip(h)).addTo(homeLayer);
     }
-    if (!fittedOnce && pts.length) {
-      map.fitBounds(L.latLngBounds(pts).pad(0.05));
-      fittedOnce = true;
-    }
+    $("#mapNote").textContent = `${fmt.format(data.homes.length)} of ${fmt.format(data.total)} homes in view` +
+      (data.total > data.homes.length ? " (zoom in to see all)" : "") +
+      ". Faded dots: counties without permit data, where the roof age assumes the original roof.";
   }
 
   function renderLeads(data) {
     const tbody = $("#leadsTable tbody");
     const a = state.areas.find((x) => x.id === state.area);
-    $("#leadsTitle").textContent = a ? `Leads in ${a.label}` : "Leads in all areas";
+    const where = a ? title(a.label) : state.county ? `${title(state.county)} County` : "all counties";
+    $("#leadsTitle").textContent = `Leads in ${where}`;
     $("#clearArea").hidden = !state.area;
     const shown = data.homes.length;
     $("#leadsHint").textContent = `${fmt.format(data.total)} homes match` +
       (data.total > shown ? ` (showing the top ${fmt.format(shown)}; the CSV has all of them)` : "") +
-      ". Sorted by lead score: older roof and stronger evidence score higher.";
+      ". Sorted by lead score: older roof, stronger evidence and (where there is no permit data) a higher chance the roof is really old score higher.";
     if (!shown) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty">No homes match these filters.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" class="empty">No homes match these filters.</td></tr>`;
       return;
     }
-    const areaName = (h) => h.neighborhood || h.carrier_route || "";
     tbody.innerHTML = data.homes.map((h) => `<tr>
-      <td>${esc(h.address)}</td><td>${esc(h.zip)}</td>
+      <td>${esc(title(h.address))}<div class="muted">${esc(title(h.city))}</div></td><td>${esc(h.zip)}</td>
       <td class="num">${h.roof_age == null ? "—" : `${h.age_is_minimum ? "≥ " : ""}${h.roof_age}`}</td>
       <td><span class="tier"><i class="dot ${h.tier === "unknown" ? "hollow" : ""}" style="background:${tierColor(h.tier)}"></i>${esc(tierLabel(h.tier))}</span></td>
+      <td class="num">${h.p_old == null ? '<span class="muted" title="Permit data available">verified</span>' : pct(h.p_old)}</td>
       <td class="num">${h.score}</td>
       <td class="muted">${esc(h.basis || "")}${h.confidence ? ` · ${esc(h.confidence)} confidence` : ""}</td>
       <td class="num">${h.year_built ?? "—"}</td>
-      <td class="muted">${esc(areaName(h))}</td></tr>`).join("");
+      <td class="muted">${esc(h.roof_material || "")}</td>
+      <td class="muted">${esc(title(h.neighborhood || ""))}</td></tr>`).join("");
   }
 
   function updateLinks() {
@@ -202,18 +255,20 @@
       <i class="dot ${t.id === "unknown" ? "hollow" : ""}" style="background:${tierColor(t.id)}"></i>${t.label}</label>`).join("");
     $("#tierFilter").addEventListener("change", (e) => {
       if (e.target.checked) state.tiers.add(e.target.value); else state.tiers.delete(e.target.value);
-      loadLeads();
+      loadLeads().catch(showError);
     });
   }
 
   // ---------- data loading ----------
   async function loadAll() {
-    const [summary, areas, homes] = await Promise.all([
+    $("#dataStatus").textContent = "Loading…";
+    const [summary, areas] = await Promise.all([
       getJSON(api("/api/summary", baseParams())),
       getJSON(api("/api/areas", areaParams())),
-      getJSON(api("/api/homes", { ...baseParams(), include_new_builds: true })),
     ]);
+    state.summary = summary;
     renderKpis(summary);
+    renderCoverage(summary);
     if (!summary.homes) {
       $("#areasTable tbody").innerHTML = `<tr><td colspan="7" class="empty"><b>No data yet.</b><br>
         Click <b>Load demo data</b> to explore a sample city, or <b>Import data</b> to upload your county's
@@ -227,9 +282,15 @@
     renderLegend();
     renderAreas();
     renderAreaShapes();
-    renderHomes(homes.homes);
+    if (fitPending) {
+      const boxes = areas.filter((a) => a.bounds).map((a) => a.bounds);
+      if (boxes.length) {
+        map.fitBounds(L.latLngBounds(boxes.flat()).pad(0.02));
+        fitPending = false;
+      }
+    }
     highlightArea();
-    await loadLeads();
+    await Promise.all([loadLeads(), loadMapHomes()]);
   }
 
   async function loadLeads() {
@@ -251,28 +312,33 @@
     document.querySelectorAll("#areasTable tbody tr").forEach((tr) =>
       tr.classList.toggle("selected", tr.dataset.id === state.area));
     const a = state.areas.find((x) => x.id === state.area);
-    if (a?.bounds && !fromMap) map.fitBounds(L.latLngBounds(a.bounds).pad(0.3), { maxZoom: 17 });
+    if (a?.bounds) map.fitBounds(L.latLngBounds(a.bounds).pad(0.2), { maxZoom: 16 });
     if (a && fromMap) document.querySelector(`#areasTable tr[data-id="${CSS.escape(a.id)}"]`)?.scrollIntoView({ block: "nearest" });
     highlightArea();
-    loadLeads();
+    loadLeads().catch(showError);
   }
 
   // ---------- events ----------
+  map.on("moveend", () => loadMapHomes().catch(showError));
+
   function bindControl(id, key, parse) {
     $(id).addEventListener("change", (e) => {
       const v = parse(e.target.value);
-      if (Number.isNaN(v)) return;
+      if (typeof v === "number" && Number.isNaN(v)) return;
       state[key] = v;
-      if (key === "groupBy") state.area = null;
+      if (key === "groupBy" || key === "county") state.area = null;
+      if (key === "county") fitPending = true;
       loadAll().catch(showError);
     });
   }
+  bindControl("#county", "county", String);
   bindControl("#groupBy", "groupBy", String);
   bindControl("#oldYears", "oldYears", (v) => parseInt(v, 10));
   bindControl("#minHomes", "minHomes", (v) => parseInt(v, 10));
   bindControl("#eddmCost", "eddmCost", parseFloat);
   bindControl("#addrCost", "addrCost", parseFloat);
-  $("#inclNew").addEventListener("change", (e) => { state.includeNew = e.target.checked; loadLeads(); });
+  $("#inclNew").addEventListener("change", (e) => { state.includeNew = e.target.checked; loadLeads().catch(showError); });
+  $("#minChance").addEventListener("change", (e) => { state.minChance = e.target.value; loadLeads().catch(showError); });
   $("#clearArea").addEventListener("click", () => { state.area = null; selectArea(null); });
   $("#areasTable tbody").addEventListener("click", (e) => {
     const tr = e.target.closest("tr[data-id]");
@@ -284,7 +350,7 @@
     e.target.disabled = true;
     try {
       await getJSON("/api/demo", { method: "POST" });
-      fittedOnce = false; state.area = null;
+      fitPending = true; state.area = null; state.county = "";
       await loadAll();
     } catch (err) { showError(err); } finally { e.target.disabled = false; }
   });
@@ -307,7 +373,7 @@
           .filter(([k]) => ["roof_replacement", "roof_repair", "new_construction", "other"].includes(k))))}\n` +
         `Matched permits to homes: ${res.analysis.matched}, homes created from permits: ${res.analysis.created}` +
         (res.analysis.ambiguous ? `, ambiguous: ${res.analysis.ambiguous}` : "");
-      fittedOnce = false;
+      fitPending = true;
       await loadAll();
     } catch (err) { out.textContent = `Import failed: ${err.message}`; } finally { btn.disabled = false; }
   });

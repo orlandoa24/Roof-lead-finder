@@ -9,20 +9,25 @@ LEAD_COLUMNS = [
     ("name", "Name"), ("address", "Address"), ("city", "City"), ("state", "State"), ("zip", "ZIP"),
     ("roof_age", "Est. Roof Age (yrs)"), ("age_is_minimum", "Age Is Minimum"),
     ("tier", "Tier"), ("score", "Score"), ("confidence", "Confidence"),
+    ("p_old", "Chance Roof Is Old (no-permit counties)"),
+    ("roof_material", "Roof Material"), ("threshold", "Old At (yrs)"),
     ("last_roof_date", "Last Reroof Permit"), ("year_built", "Year Built"),
     ("basis", "How Estimated"), ("neighborhood", "Neighborhood"),
     ("carrier_route", "Carrier Route"), ("owner_name", "Owner"),
-    ("owner_address", "Owner Mailing Address"), ("lat", "Latitude"), ("lon", "Longitude"),
+    ("owner_address", "Owner Mailing Address"), ("county", "County"), ("parcel_id", "Parcel ID"),
+    ("lat", "Latitude"), ("lon", "Longitude"),
 ]
 
 AREA_COLUMNS = [
     ("rank", "Rank"), ("label", "Area"), ("homes", "Homes"), ("old_roofs", "Old Roofs"),
     ("old_share", "Old Roof Share"), ("hot", "Hot Leads"), ("new_builds", "New Builds"),
-    ("recent_reroofs", "Recently Reroofed"), ("median_roof_age", "Median Roof Age"),
+    ("recent_reroofs", "Recently Reroofed"), ("avg_roof_age", "Avg Est. Roof Age"),
+    ("low_confidence", "Low-Confidence Estimates"),
+    ("estimated_homes", "Homes Without Permit Data (old count estimated)"),
     ("recommendation", "Recommendation"), ("eddm_cost", "EDDM Cost (all homes)"),
     ("eddm_cost_per_old_roof", "EDDM Cost per Old Roof"),
     ("addressed_cost", "Addressed Cost (old roofs only)"), ("zips", "ZIPs"),
-    ("carrier_routes", "Carrier Routes"), ("neighborhoods", "Neighborhoods"),
+    ("carrier_routes", "Carrier Routes"), ("cities", "Cities"), ("counties", "Counties"),
     ("center", "Center (lat, lon)"),
 ]
 

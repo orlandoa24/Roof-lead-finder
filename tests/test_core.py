@@ -10,8 +10,9 @@ from roof_lead_finder.classify import (
 from roof_lead_finder.config import Settings
 from roof_lead_finder.export import leads_csv
 from roof_lead_finder.ingest import detect_mapping, import_permits, import_properties
-from roof_lead_finder.leads import Params, filter_leads, grid_cell, load_homes, rank_areas, tier_for
-from roof_lead_finder.normalize import address_key, normalize_zip, parse_date
+from roof_lead_finder import leads as leads_mod
+from roof_lead_finder.leads import Filters, Params, grid_cell, query_homes, rank_areas, summary, tier_for
+from roof_lead_finder.normalize import address_key, normalize_material, normalize_zip, parse_date
 from roof_lead_finder.sources.census_geocoder import parse_response
 
 TODAY = date(2026, 6, 1)
@@ -48,6 +49,20 @@ def test_normalize_zip():
     assert normalize_zip(None) == ""
 
 
+@pytest.mark.parametrize("raw, material", [
+    ("Asphalt/Fiberglass Shingle", "shingle"),
+    ("Concrete Tile", "tile"),
+    ("Clay tile", "tile"),
+    ("Metal - Standing Seam", "metal"),
+    ("Built-up / tar & gravel", "flat"),
+    ("Thatch", "other"),
+    ("", None),
+    (None, None),
+])
+def test_normalize_material(raw, material):
+    assert normalize_material(raw) == material
+
+
 # ---------- permit classification ----------
 
 @pytest.mark.parametrize("texts, expected", [
@@ -64,6 +79,10 @@ def test_normalize_zip():
     (("Residential", "New", "New single family residence"), NEW_CONSTRUCTION),
     (("Residential Building", "New", ""), NEW_CONSTRUCTION),
     (("Plumbing", "Water heater"), OTHER),
+    (("Building", "Screen room addition with roof"), OTHER),
+    (("Roofing", "Pool cage / screen roof"), OTHER),
+    (("Mechanical", "Change out A/C condenser on roof"), OTHER),
+    (("Roof", "Reroof over existing shingles"), ROOF_REPLACEMENT),
     ((None, None), OTHER),
 ])
 def test_classify(texts, expected):
@@ -127,6 +146,7 @@ def test_grid_cells_are_stable():
 
 @pytest.fixture
 def conn():
+    leads_mod._CALIBRATION_CACHE.clear()
     c = db.connect(":memory:")
     yield c
     c.close()
@@ -134,6 +154,10 @@ def conn():
 
 def settings(**kw):
     return Settings(db_path=":memory:", as_of=TODAY.isoformat(), **kw)
+
+
+def all_homes(conn, params, **filters):
+    return query_homes(conn, params, Filters(**filters))[1]
 
 
 PARCELS = [
@@ -176,27 +200,29 @@ def test_end_to_end(conn):
     assert res["stats"]["roof_replacement"] == 2
     result = analyze(conn, s)
     assert result["matched"] == 1          # 104 Oak St reroof
-    assert result["created"] == 1          # 900 Elm St has no parcel: created from permit
+    # 900 Elm St isn't on the property roll (e.g. a condo or commercial parcel when
+    # the roll is single-family homes), so it isn't turned into a lead.
+    assert result["created"] == 0
     assert result["coverage_start"] == "2000-01-15"
+    assert result["coverage"] == {"": "2000-01-15"}
 
     params = Params.from_settings(s)
-    homes = {h["address"]: h for h in load_homes(conn, params)}
+    homes = {h["address"]: h for h in all_homes(conn, params)}
     assert homes["100 Oak Street"]["age_is_minimum"] == 1   # built 1975, no reroof since 2000
     assert homes["100 Oak Street"]["tier"] == "hot"
     assert homes["104 Oak Street"]["tier"] == "newer"        # reroofed 2021
     assert homes["104 Oak Street"]["recent_reroof"]
-    assert homes["900 ELM ST, DEMO, TX 75001"]["roof_year"] == 2004
     assert homes["5 New Lane"]["is_new_build"]
 
-    areas = rank_areas(list(homes.values()), params, "neighborhood", min_homes=1)
+    areas = rank_areas(conn, params, "neighborhood", min_homes=1)
     assert [a["id"] for a in areas] == ["OLDTOWN", "NEWBUILD"]
     old = areas[0]
     assert old["homes"] == 3 and old["old_roofs"] == 2 and old["recent_reroofs"] == 1
     assert old["recommendation"] == "EDDM"                   # 67% >= 0.25/0.45
     assert areas[1]["recommendation"] == "Low priority" and areas[1]["new_builds"] == 2
 
-    leads = filter_leads(list(homes.values()), min_age=params.old_roof_years)
-    assert {h["address"] for h in leads} == {"100 Oak Street", "102 Oak Street", "900 ELM ST, DEMO, TX 75001"}
+    leads = all_homes(conn, params, min_age=params.old_roof_years, exclude_new_builds=True)
+    assert {h["address"] for h in leads} == {"100 Oak Street", "102 Oak Street"}
     csv_text = leads_csv(leads)
     assert "A Smith" in csv_text and "Current Resident" in csv_text
 
@@ -218,13 +244,13 @@ def test_reanalyze_is_idempotent(conn):
     first = analyze(conn, s)
     second = analyze(conn, s)
     assert first == second
-    assert conn.execute("SELECT COUNT(*) FROM properties").fetchone()[0] == 6
+    assert conn.execute("SELECT COUNT(*) FROM properties").fetchone()[0] == 5
 
 
 def test_permit_only_mode(conn):
     import_permits(conn, PERMITS, source="test")
     analyze(conn, settings())
-    homes = load_homes(conn, Params.from_settings(settings()))
+    homes = all_homes(conn, Params.from_settings(settings()))
     assert {h["address"] for h in homes} == {
         "104 OAK ST, DEMO, TX 75001", "900 ELM ST, DEMO, TX 75001"}
 
@@ -233,7 +259,7 @@ def test_carrier_route_grouping(conn):
     import_properties(conn, [dict(p, CRRT="C001") for p in PARCELS])
     analyze(conn, settings())
     params = Params.from_settings(settings())
-    areas = rank_areas(load_homes(conn, params), params, "carrier_route")
+    areas = rank_areas(conn, params, "carrier_route")
     assert {a["id"] for a in areas} == {"75001-C001", "75002-C001"}
 
 
@@ -254,7 +280,68 @@ def test_demo_generates_ranked_neighborhoods(conn, tmp_path):
     s = settings()
     analyze(conn, s)
     params = Params.from_settings(s)
-    areas = rank_areas(load_homes(conn, params), params, "neighborhood")
+    areas = rank_areas(conn, params, "neighborhood")
     order = [a["id"] for a in areas]
     assert order[-1] == "CEDAR PARK ESTATES"          # new construction ranks last
     assert set(order[:2]) == {"MAPLE RIDGE", "OAK HOLLOW"}
+
+
+# ---------- several counties, parcel IDs, calibration ----------
+
+def county_homes(county, n, built, prefix):
+    return [{"PARCEL_ID": f"{prefix}-{i:04d}", "SITUS_ADDRESS": f"{i} {prefix} Way", "SITUS_ZIP": "34200",
+             "YEAR_BUILT": str(built), "SUBDIVISION": f"{prefix} {built}", "Roof Cover": "Asphalt Shingle",
+             "Latitude": "27.3", "Longitude": "-82.5"} for i in range(n)]
+
+
+def test_parcel_matching_and_calibration(conn):
+    s = settings(old_roof_years=15, permit_coverage={"manatee": "1995-01-01"})
+    # Permit county: 100 homes built 1985, 90 of them reroofed in 2018; 40 built 2008, none reroofed.
+    import_properties(conn, county_homes("manatee", 100, 1985, "M85") + county_homes("manatee", 40, 2008, "M08"),
+                      county="manatee")
+    permits = [{"Permit Number": f"R{i}", "PARID": f"M85{i:04d}", "Issue Date": "2018-05-01",
+                "Permit Type": "Reroof", "Status": "Finaled"} for i in range(90)]
+    permits.append({"Permit Number": "X1", "PARID": "M85-0095", "Issue Date": "2019-01-01",
+                    "Permit Type": "Reroof", "Status": "Void"})
+    res = import_permits(conn, permits, source="t", county="manatee")
+    assert res["stats"]["skipped_canceled"] == 1
+    # No-permit county: the same build periods.
+    import_properties(conn, county_homes("sarasota", 50, 1985, "S85") + county_homes("sarasota", 50, 2008, "S08"),
+                      county="sarasota")
+    result = analyze(conn, s)
+    assert result["matched"] == 90 and set(result["coverage"]) == {"manatee"}
+
+    params = Params.from_settings(s)
+    calib = leads_mod.calibration(conn, params)
+    rows = {(b, x): p for b, x, p in calib["rows"]}
+    assert rows[(1985, 0.0)] == pytest.approx(0.10)   # 10 of 100 still on the 1985 roof
+    assert rows[(2005, 0.0)] == pytest.approx(1.0)    # 2008 roofs are 18 yrs old in 2026
+
+    sar = all_homes(conn, params, county="sarasota")
+    assert {round(h["p_old"], 2) for h in sar} == {0.10, 1.0}
+    assert all(h["roof_material"] == "shingle" for h in sar)
+    assert all(h["p_old"] is None for h in all_homes(conn, params, county="manatee"))
+
+    # Area counts for the no-permit county are expected values, not raw counts.
+    by_county = {a["id"]: a for a in rank_areas(conn, params, "county", min_homes=1)}
+    assert by_county["sarasota"]["old_roofs"] == 55      # 50 * 0.10 + 50 * 1.0
+    assert by_county["manatee"]["old_roofs"] == 50       # 10 + 40, verified
+    assert by_county["sarasota"]["estimated_homes"] == 100
+
+    # A min-likelihood filter drops the 1985 Sarasota homes (10% chance).
+    likely = all_homes(conn, params, county="sarasota", min_likelihood=0.25)
+    assert len(likely) == 50 and all(h["year_built"] == 2008 for h in likely)
+
+    s_sum = summary(conn, params, "sarasota")
+    assert s_sum["homes"] == 100 and s_sum["old_roofs"] == 55 and s_sum["hot_verified"] == 0
+
+
+def test_tile_roofs_get_a_longer_threshold(conn):
+    s = settings(old_roof_years=15, material_extra_years={"tile": 10})
+    rows = county_homes("x", 2, 2006, "T")
+    rows[0]["Roof Cover"] = "Concrete Tile"
+    import_properties(conn, rows, county="x")
+    analyze(conn, s)
+    homes = {h["roof_material"]: h for h in all_homes(conn, Params.from_settings(s))}
+    assert homes["tile"]["threshold"] == 25 and not homes["tile"]["is_old"]
+    assert homes["shingle"]["threshold"] == 15 and homes["shingle"]["is_old"]

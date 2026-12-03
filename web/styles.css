@@ -140,3 +140,11 @@ dialog form { display: flex; flex-direction: column; gap: 10px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 .leaflet-tooltip { font: 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+
+.coverage { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; font-size: 13px; }
+.coverage ul { margin: 4px 0 0; padding-left: 18px; }
+.coverage li { margin: 2px 0; }
+.coverage .ok::before { content: "✓ "; color: var(--tier-newer); font-weight: 700; }
+.coverage .warn::before { content: "! "; color: var(--tier-warm); font-weight: 700; }
+.map-note { padding: 6px 12px; font-size: 12px; color: var(--text-secondary); border-top: 1px solid var(--border); }
+.est { color: var(--text-secondary); }

@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS properties (
     owner_address   TEXT,
     land_use        TEXT,
     from_permits    INTEGER NOT NULL DEFAULT 0,
+    parcel_id       TEXT,
+    county          TEXT NOT NULL DEFAULT '',
+    roof_material   TEXT,
     UNIQUE (address_key, zip)
 );
 CREATE INDEX IF NOT EXISTS idx_properties_key ON properties(address_key);
@@ -43,6 +46,9 @@ CREATE TABLE IF NOT EXISTS permits (
     lon             REAL,
     category        TEXT,
     property_id     INTEGER REFERENCES properties(id),
+    parcel_id       TEXT,
+    county          TEXT NOT NULL DEFAULT '',
+    status          TEXT,
     UNIQUE (source, permit_number)
 );
 CREATE INDEX IF NOT EXISTS idx_permits_key ON permits(address_key);
@@ -56,13 +62,35 @@ CREATE TABLE IF NOT EXISTS roof_estimates (
     age_is_minimum  INTEGER NOT NULL DEFAULT 0,
     confidence      TEXT,
     basis           TEXT,
-    roof_permits    INTEGER NOT NULL DEFAULT 0
+    roof_permits    INTEGER NOT NULL DEFAULT 0,
+    grid_cell       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+"""
+
+
+# Columns added after the first release: (table, column, definition).
+MIGRATIONS = [
+    ("properties", "parcel_id", "TEXT"),
+    ("properties", "county", "TEXT NOT NULL DEFAULT ''"),
+    ("properties", "roof_material", "TEXT"),
+    ("permits", "parcel_id", "TEXT"),
+    ("permits", "county", "TEXT NOT NULL DEFAULT ''"),
+    ("permits", "status", "TEXT"),
+    ("roof_estimates", "grid_cell", "TEXT"),
+]
+
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_properties_parcel ON properties(county, parcel_id);
+CREATE INDEX IF NOT EXISTS idx_properties_county ON properties(county);
+CREATE INDEX IF NOT EXISTS idx_properties_zip ON properties(zip);
+CREATE INDEX IF NOT EXISTS idx_permits_parcel ON permits(county, parcel_id);
+CREATE INDEX IF NOT EXISTS idx_permits_property ON permits(property_id);
+CREATE INDEX IF NOT EXISTS idx_estimates_grid ON roof_estimates(grid_cell);
 """
 
 
@@ -74,6 +102,11 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    for table, column, definition in MIGRATIONS:
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    conn.executescript(INDEXES)
     return conn
 
 

@@ -13,15 +13,22 @@ import io
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 from .classify import classify_permit
 from .normalize import (
-    address_key, extract_zip, join_address, normalize_zip, parse_date, parse_float, parse_year,
+    address_key, extract_zip, join_address, normalize_material, normalize_zip, parse_date, parse_float,
+    parse_year,
 )
 
+# Permits in these states never happened (or were not built), so they are skipped.
+DEAD_STATUSES = {"canceled", "cancelled", "void", "voided", "withdrawn", "denied", "rejected"}
+
 PERMIT_FIELDS: dict[str, list[str]] = {
+    "parcel_id": ["parcel_id", "parid", "parcelid", "parcel_number", "parcel_no", "folio", "pin",
+                  "strap", "account_number"],
+    "status": ["permit_status", "status", "status_current", "current_status"],
     "permit_number": ["permit_number", "permit_num", "permitnumber", "permit_no", "permit_id",
                       "permit", "application_number", "record_id", "record_number",
                       "case_number", "folder_number", "id"],
@@ -56,6 +63,9 @@ PERMIT_TYPE_COLUMNS = [
 ]
 
 PROPERTY_FIELDS: dict[str, list[str]] = {
+    "parcel_id": ["parcel_id", "parid", "parcelid", "parcel_number", "parcel_no", "folio", "pin",
+                  "strap", "account_number", "account"],
+    "roof_material": ["roof_material", "roof_cover", "roofcover", "roof_type", "roofing_material"],
     "address": ["situs_address", "site_address", "property_address", "prop_address", "address",
                 "full_address", "location_address", "physical_address", "situs", "addr",
                 "street_address", "address1", "situs_addr"],
@@ -185,8 +195,17 @@ def read_csv_bytes(raw: bytes) -> Iterator[dict]:
 
 
 def import_permits(conn: sqlite3.Connection, rows: Iterable[dict], source: str = "permits",
-                   overrides: dict | None = None) -> dict:
-    """Insert or update permits. Returns import statistics."""
+                   overrides: dict | None = None, county: str = "",
+                   categorize: Callable[[dict], str | None] | None = None,
+                   keep: set[str] | None = None) -> dict:
+    """Insert or update permits. Returns import statistics.
+
+    ``county`` tags the permits so roof estimates only use permits from the
+    county a home is in. ``categorize(row)`` may return a category for a raw
+    row (e.g. from a county's permit type codes); None falls back to the
+    keyword classifier. ``keep`` limits which categories are stored, so a
+    county-wide file need not store every fence and water-heater permit.
+    """
     mapping: dict | None = None
     stats = Counter()
     batch = []
@@ -196,15 +215,23 @@ def import_permits(conn: sqlite3.Connection, rows: Iterable[dict], source: str =
         stats["rows"] += 1
         address = _address_from(row, mapping)
         key = address_key(address)
-        if not key:
+        parcel = _clean_id(_get(row, mapping, "parcel_id"))
+        if not key and not parcel:
             stats["skipped_no_address"] += 1
+            continue
+        status = _get(row, mapping, "status")
+        if status and str(status).strip().lower() in DEAD_STATUSES:
+            stats["skipped_canceled"] += 1
             continue
         issued = parse_date(_get(row, mapping, "issue_date"))
         description = _get(row, mapping, "description")
         type_text = " | ".join(str(row[c]).strip() for c in mapping.get("type_columns", [])
                                if row.get(c) not in (None, ""))
-        category = classify_permit(type_text, description)
+        category = (categorize(row) if categorize else None) or classify_permit(type_text, description)
         stats[category] += 1
+        if keep is not None and category not in keep:
+            stats["skipped_not_kept"] += 1
+            continue
         number = _get(row, mapping, "permit_number")
         if number is None:
             number = "h:" + hashlib.sha1(f"{key}|{issued}|{type_text}|{description}".encode()).hexdigest()[:16]
@@ -214,14 +241,22 @@ def import_permits(conn: sqlite3.Connection, rows: Iterable[dict], source: str =
             source, str(number), address, key, zip_code, _get(row, mapping, "city"),
             _get(row, mapping, "state"), issued.isoformat() if issued else None,
             type_text or None, description, parse_float(_get(row, mapping, "valuation")),
-            lat, lon, category,
+            lat, lon, category, parcel, county, status,
         ))
         if len(batch) >= 5000:
             _flush_permits(conn, batch)
     _flush_permits(conn, batch)
     conn.commit()
-    stats["imported"] = stats["rows"] - stats["skipped_no_address"]
+    stats["imported"] = (stats["rows"] - stats["skipped_no_address"] - stats["skipped_canceled"]
+                         - stats["skipped_not_kept"])
     return {"stats": dict(stats), "mapping": mapping or {}}
+
+
+def _clean_id(value) -> str | None:
+    if value is None:
+        return None
+    text = re.sub(r"[\s\-]", "", str(value)).upper()
+    return text or None
 
 
 def _flush_permits(conn: sqlite3.Connection, batch: list) -> None:
@@ -229,21 +264,23 @@ def _flush_permits(conn: sqlite3.Connection, batch: list) -> None:
         return
     conn.executemany(
         """INSERT INTO permits (source, permit_number, address, address_key, zip, city, state,
-               issue_date, permit_type, description, valuation, lat, lon, category)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               issue_date, permit_type, description, valuation, lat, lon, category,
+               parcel_id, county, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(source, permit_number) DO UPDATE SET
                address = excluded.address, address_key = excluded.address_key,
                zip = excluded.zip, city = excluded.city, state = excluded.state,
                issue_date = excluded.issue_date, permit_type = excluded.permit_type,
                description = excluded.description, valuation = excluded.valuation,
-               lat = excluded.lat, lon = excluded.lon, category = excluded.category""",
+               lat = excluded.lat, lon = excluded.lon, category = excluded.category,
+               parcel_id = excluded.parcel_id, county = excluded.county, status = excluded.status""",
         batch,
     )
     batch.clear()
 
 
 def import_properties(conn: sqlite3.Connection, rows: Iterable[dict],
-                      overrides: dict | None = None) -> dict:
+                      overrides: dict | None = None, county: str = "") -> dict:
     """Insert or update properties (e.g. a county assessor / parcel export).
 
     Re-importing a file updates matching homes and only overwrites fields the
@@ -270,7 +307,8 @@ def import_properties(conn: sqlite3.Connection, rows: Iterable[dict],
             key, zip_code, address, _get(row, mapping, "city"), _get(row, mapping, "state"),
             lat, lon, year, _get(row, mapping, "neighborhood"), _get(row, mapping, "carrier_route"),
             _get(row, mapping, "owner_name"), _get(row, mapping, "owner_address"),
-            _get(row, mapping, "land_use"),
+            _get(row, mapping, "land_use"), _clean_id(_get(row, mapping, "parcel_id")), county,
+            normalize_material(_get(row, mapping, "roof_material")),
         ))
         if len(batch) >= 5000:
             _flush_properties(conn, batch)
@@ -285,8 +323,9 @@ def _flush_properties(conn: sqlite3.Connection, batch: list) -> None:
         return
     conn.executemany(
         """INSERT INTO properties (address_key, zip, address, city, state, lat, lon, year_built,
-               neighborhood, carrier_route, owner_name, owner_address, land_use, from_permits)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+               neighborhood, carrier_route, owner_name, owner_address, land_use,
+               parcel_id, county, roof_material, from_permits)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
            ON CONFLICT(address_key, zip) DO UPDATE SET
                address = COALESCE(excluded.address, address),
                city = COALESCE(excluded.city, city),
@@ -299,6 +338,9 @@ def _flush_properties(conn: sqlite3.Connection, batch: list) -> None:
                owner_name = COALESCE(excluded.owner_name, owner_name),
                owner_address = COALESCE(excluded.owner_address, owner_address),
                land_use = COALESCE(excluded.land_use, land_use),
+               parcel_id = COALESCE(excluded.parcel_id, parcel_id),
+               county = CASE WHEN excluded.county != '' THEN excluded.county ELSE county END,
+               roof_material = COALESCE(excluded.roof_material, roof_material),
                from_permits = 0""",
         batch,
     )

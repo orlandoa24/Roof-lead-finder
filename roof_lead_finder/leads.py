@@ -1,18 +1,31 @@
-"""Lead scoring and neighborhood (area) ranking for direct mail."""
+"""Lead scoring and neighborhood (area) ranking for direct mail.
+
+Tiers and scores depend on settings the dashboard changes live (old-roof
+threshold, costs), so they are computed in SQL at query time rather than
+stored. That keeps hundreds of thousands of homes fast.
+"""
 
 from __future__ import annotations
 
 import math
 import sqlite3
-import statistics
-from dataclasses import dataclass, replace
-from datetime import date
+from dataclasses import dataclass, field, replace
+from datetime import date, timedelta
 
 from .config import Settings
 
-GROUP_BYS = ("grid", "zip", "neighborhood", "carrier_route")
+GROUP_BYS = ("grid", "zip", "neighborhood", "carrier_route", "county")
 TIERS = ("hot", "warm", "watch", "newer", "unknown")
 CONFIDENCE_WEIGHT = {"high": 1.0, "medium": 0.9, "low": 0.75}
+
+AREA_EXPR = {
+    "grid": "e.grid_cell",
+    "zip": "NULLIF(p.zip, '')",
+    "neighborhood": "NULLIF(UPPER(TRIM(p.neighborhood)), '')",
+    "carrier_route": "CASE WHEN COALESCE(TRIM(p.carrier_route), '') = '' THEN NULL "
+                     "ELSE p.zip || '-' || UPPER(TRIM(p.carrier_route)) END",
+    "county": "NULLIF(p.county, '')",
+}
 
 
 @dataclass(frozen=True)
@@ -25,16 +38,20 @@ class Params:
     addressed_cost_per_piece: float
     targeted_min_old_share: float
     today: date
+    material_extra_years: dict = field(default_factory=dict, hash=False, compare=False)
 
     @classmethod
     def from_settings(cls, s: Settings, **overrides) -> "Params":
         params = cls(s.old_roof_years, s.new_construction_years, s.recent_reroof_years,
                      s.grid_size_deg, s.eddm_cost_per_piece, s.addressed_cost_per_piece,
-                     s.targeted_min_old_share, s.today)
+                     s.targeted_min_old_share, s.today, dict(s.material_extra_years or {}))
         return replace(params, **{k: v for k, v in overrides.items() if v is not None})
 
+    def threshold(self, material: str | None) -> float:
+        return self.old_roof_years + self.material_extra_years.get(material or "", 0)
 
-def tier_for(age: float | None, old_years: int) -> str:
+
+def tier_for(age: float | None, old_years: float) -> str:
     if age is None:
         return "unknown"
     if age >= old_years + 5:
@@ -46,8 +63,8 @@ def tier_for(age: float | None, old_years: int) -> str:
     return "newer"
 
 
-def score_for(age: float | None, confidence: str | None, old_years: int) -> int:
-    """0-100. 100 = roof 10+ years past the old-roof threshold, high confidence."""
+def score_for(age: float | None, confidence: str | None, old_years: float) -> int:
+    """0-100. 100 = roof 10+ years past its old-roof threshold, high confidence."""
     if age is None:
         return 0
     base = min(age / (old_years + 10), 1.0)
@@ -59,162 +76,312 @@ def grid_cell(lat: float, lon: float, size: float) -> tuple[str, list[list[float
     lat_i = math.floor(lat / size)
     lon_size = size / max(math.cos(math.radians((lat_i + 0.5) * size)), 0.1)
     lon_i = math.floor(lon / lon_size)
+    return f"{lat_i}:{lon_i}", cell_bounds(f"{lat_i}:{lon_i}", size)
+
+
+def cell_bounds(cell: str, size: float) -> list[list[float]]:
+    lat_i, lon_i = (int(v) for v in cell.split(":"))
+    lon_size = size / max(math.cos(math.radians((lat_i + 0.5) * size)), 0.1)
     south, west = lat_i * size, lon_i * lon_size
-    bounds = [[round(south, 6), round(west, 6)], [round(south + size, 6), round(west + lon_size, 6)]]
-    return f"{lat_i}:{lon_i}", bounds
+    return [[round(south, 6), round(west, 6)], [round(south + size, 6), round(west + lon_size, 6)]]
 
 
-def load_homes(conn: sqlite3.Connection, params: Params) -> list[dict]:
-    rows = conn.execute(
-        """SELECT p.id, p.address, p.city, p.state, p.zip, p.lat, p.lon, p.year_built,
-                  p.neighborhood, p.carrier_route, p.owner_name, p.owner_address, p.land_use,
-                  p.from_permits, e.last_roof_date, e.roof_year, e.roof_age, e.age_is_minimum,
-                  e.confidence, e.basis, e.roof_permits
-           FROM properties p LEFT JOIN roof_estimates e ON e.property_id = p.id"""
-    ).fetchall()
+@dataclass
+class Filters:
+    county: str | None = None
+    group_by: str | None = None
+    area: str | None = None
+    min_age: float | None = None
+    tiers: list[str] | None = None
+    exclude_new_builds: bool = False
+    bbox: tuple[float, float, float, float] | None = None  # south, west, north, east
+    # For homes in counties without permit data: minimum chance the roof is old.
+    min_likelihood: float | None = None
+
+
+_CALIBRATION_CACHE: dict = {}
+
+
+def calibration(conn: sqlite3.Connection, params: Params) -> dict:
+    """Chance a roof is old, by build period, learned from counties with permit data.
+
+    In a county with no permit records every home looks like it still has its
+    original roof. Counties that do have permits show how often homes of each
+    build period have really been reroofed (in Manatee, over 90% of pre-2000
+    homes). For homes without permit coverage, ``p_old`` is the share of
+    permit-covered homes from the same 5-year build period whose roof is old,
+    at the home's own threshold (tile and metal last longer).
+    """
+    import json
+
+    from . import db
+
+    covered = sorted(json.loads(db.get_meta(conn, "coverage") or "{}"))
+    key = (id(conn), db.get_meta(conn, "analysis_id"), tuple(covered), params.old_roof_years,
+           tuple(sorted(params.material_extra_years.items())))
+    if key in _CALIBRATION_CACHE:
+        return _CALIBRATION_CACHE[key]
+    result = {"covered": covered, "rows": [], "default": None}
+    uncovered = conn.execute(
+        f"SELECT COUNT(*) FROM properties WHERE county NOT IN ({','.join('?' * len(covered))})",
+        covered).fetchone()[0] if covered else 0
+    if covered and uncovered:
+        marks = ",".join("?" * len(covered))
+        extras = sorted({0.0, *(float(v) for v in params.material_extra_years.values())})
+        for extra in extras:
+            threshold = params.old_roof_years + extra
+            for b, p, n in conn.execute(
+                f"""SELECT (p.year_built / 5) * 5, AVG(e.roof_age >= ?), COUNT(*)
+                    FROM properties p JOIN roof_estimates e ON e.property_id = p.id
+                    WHERE p.county IN ({marks}) AND e.confidence IN ('high', 'medium')
+                      AND p.year_built IS NOT NULL
+                    GROUP BY 1 HAVING COUNT(*) >= 30""", (threshold, *covered)):
+                result["rows"].append((int(b), extra, round(p, 4)))
+        overall = conn.execute(
+            f"""SELECT AVG(e.roof_age >= ?) FROM properties p JOIN roof_estimates e ON e.property_id = p.id
+                WHERE p.county IN ({marks}) AND e.confidence IN ('high', 'medium')""",
+            (params.old_roof_years, *covered)).fetchone()[0]
+        result["default"] = round(overall or 0, 4)
+    if len(_CALIBRATION_CACHE) > 50:
+        _CALIBRATION_CACHE.clear()
+    _CALIBRATION_CACHE[key] = result
+    return result
+
+
+def _homes_sql(params: Params, filters: Filters, area_expr: str | None = None,
+               calib: dict | None = None) -> tuple[str, dict]:
+    """A query of homes with tier, score and flags computed for the given settings."""
+    args: dict = {
+        "old": params.old_roof_years,
+        "new_year": params.today.year - params.new_construction_years,
+        "recent": (params.today - timedelta(days=round(params.recent_reroof_years * 365.25))).isoformat(),
+    }
+    cases = []
+    for i, (material, extra) in enumerate(sorted(params.material_extra_years.items())):
+        args[f"mat{i}"], args[f"extra{i}"] = material, float(extra)
+        cases.append(f"WHEN :mat{i} THEN :extra{i}")
+    extra_sql = f"CASE p.roof_material {' '.join(cases)} ELSE 0 END" if cases else "0"
+    where = ["1 = 1"]
+    if filters.county:
+        where.append("p.county = :county")
+        args["county"] = filters.county
+    if filters.group_by and filters.area:
+        where.append(f"{AREA_EXPR[filters.group_by]} = :area")
+        args["area"] = filters.area
+    if filters.bbox:
+        where.append("p.lat BETWEEN :s AND :n AND p.lon BETWEEN :w AND :e")
+        args.update(zip(("s", "w", "n", "e"), filters.bbox))
+    area_col = f", {area_expr} AS area" if area_expr else ""
+    with_sql, join_sql, p_old_sql = "", "", "NULL"
+    if calib and calib["rows"]:
+        values = ",".join(f"({b},{float(x)},{float(p)})" for b, x, p in calib["rows"])
+        with_sql = f"WITH calib(b, extra, p) AS (VALUES {values}) "
+        join_sql = f"LEFT JOIN calib c ON c.b = (p.year_built / 5) * 5 AND c.extra = {extra_sql}"
+        marks = []
+        for i, county in enumerate(calib["covered"]):
+            args[f"cov{i}"] = county
+            marks.append(f":cov{i}")
+        args["p_default"] = calib["default"]
+        p_old_sql = (f"CASE WHEN p.county IN ({','.join(marks)}) THEN NULL "
+                     f"ELSE COALESCE(c.p, :p_default) END")
+    inner = f"""
+        SELECT p.id, p.address, p.city, p.state, p.zip, p.lat, p.lon, p.year_built, p.neighborhood,
+               p.carrier_route, p.owner_name, p.owner_address, p.county, p.parcel_id, p.roof_material,
+               p.from_permits, e.last_roof_date, e.roof_year, e.roof_age, e.age_is_minimum,
+               e.confidence, e.basis, e.roof_permits, e.grid_cell,
+               :old + {extra_sql} AS threshold, {p_old_sql} AS p_old{area_col}
+        FROM properties p JOIN roof_estimates e ON e.property_id = p.id {join_sql}
+        WHERE {' AND '.join(where)}"""
+    sql = f"""{with_sql}
+        SELECT h.*,
+            CASE WHEN roof_age IS NULL THEN 'unknown'
+                 WHEN roof_age >= threshold + 5 THEN 'hot'
+                 WHEN roof_age >= threshold THEN 'warm'
+                 WHEN roof_age >= threshold - 3 THEN 'watch'
+                 ELSE 'newer' END AS tier,
+            CASE WHEN roof_age IS NULL THEN 0 ELSE CAST(ROUND(100 * MIN(roof_age / (threshold + 10.0), 1.0)
+                 * CASE confidence WHEN 'high' THEN 1.0 WHEN 'medium' THEN 0.9 ELSE 0.75 END
+                 * COALESCE(p_old, 1.0)) AS INTEGER)
+                 END AS score,
+            (roof_age IS NOT NULL AND roof_age >= threshold) AS is_old,
+            COALESCE(p_old, roof_age IS NOT NULL AND roof_age >= threshold) AS expected_old,
+            (year_built IS NOT NULL AND year_built >= :new_year) AS is_new_build,
+            (last_roof_date IS NOT NULL AND last_roof_date >= :recent) AS recent_reroof
+        FROM ({inner}) h"""
+    return sql, args
+
+
+def query_homes(conn: sqlite3.Connection, params: Params, filters: Filters | None = None,
+                limit: int | None = None, order: str = "score") -> tuple[int, list[dict]]:
+    """Homes matching the filters, best leads first. Returns (total, rows)."""
+    filters = filters or Filters()
+    sql, args = _homes_sql(params, filters, calib=calibration(conn, params))
+    outer = ["1 = 1"]
+    if filters.min_age is not None:
+        outer.append("roof_age >= :min_age")
+        args["min_age"] = filters.min_age
+    if filters.tiers:
+        names = [t for t in filters.tiers if t in TIERS]
+        outer.append("tier IN (%s)" % ",".join(f"'{t}'" for t in names) if names else "0")
+    if filters.exclude_new_builds:
+        outer.append("NOT is_new_build")
+    if filters.min_likelihood:
+        outer.append("(p_old IS NULL OR p_old >= :min_p)")
+        args["min_p"] = filters.min_likelihood
+    base = f"SELECT * FROM ({sql}) WHERE {' AND '.join(outer)}"
+    total = conn.execute(f"SELECT COUNT(*) FROM ({base})", args).fetchone()[0]
+    order_sql = "score DESC, address" if order == "score" else "score ASC, address"
+    rows = conn.execute(f"{base} ORDER BY {order_sql}" + (f" LIMIT {int(limit)}" if limit else ""), args)
     homes = []
-    old, today = params.old_roof_years, params.today
     for r in rows:
         h = dict(r)
-        h["tier"] = tier_for(h["roof_age"], old)
-        h["score"] = score_for(h["roof_age"], h["confidence"], old)
-        h["is_old"] = h["roof_age"] is not None and h["roof_age"] >= old
-        h["is_new_build"] = bool(h["year_built"] and h["year_built"] >= today.year - params.new_construction_years)
-        h["recent_reroof"] = bool(
-            h["last_roof_date"]
-            and (today - date.fromisoformat(h["last_roof_date"])).days <= params.recent_reroof_years * 365.25
-        )
-        if h["lat"] is not None and h["lon"] is not None:
-            h["grid"], h["grid_bounds"] = grid_cell(h["lat"], h["lon"], params.grid_size_deg)
-        else:
-            h["grid"], h["grid_bounds"] = None, None
+        for flag in ("is_old", "is_new_build", "recent_reroof"):
+            h[flag] = bool(h[flag])
         homes.append(h)
-    return homes
+    return total, homes
 
 
-def area_id(home: dict, group_by: str) -> str | None:
-    if group_by == "grid":
-        return home["grid"]
-    if group_by == "zip":
-        return home["zip"] or None
-    if group_by == "neighborhood":
-        return (home["neighborhood"] or "").strip().upper() or None
-    if group_by == "carrier_route":
-        route = (home["carrier_route"] or "").strip().upper()
-        return f"{home['zip']}-{route}" if route and home["zip"] else (route or None)
-    raise ValueError(f"group_by must be one of {GROUP_BYS}")
+def recommend(old: int, homes: int, params: Params) -> str:
+    share = old / homes if homes else 0
+    if old and share >= params.eddm_cost_per_piece / params.addressed_cost_per_piece:
+        return "EDDM"
+    if old and share >= params.targeted_min_old_share:
+        return "Addressed list"
+    return "Low priority"
 
 
-def rank_areas(homes: list[dict], params: Params, group_by: str = "grid",
-               min_homes: int = 1) -> list[dict]:
+def rank_areas(conn: sqlite3.Connection, params: Params, group_by: str = "grid",
+               min_homes: int = 1, county: str | None = None) -> list[dict]:
     """Summarise each area and rank by share of homes with old roofs."""
-    groups: dict[str, list[dict]] = {}
-    for h in homes:
-        key = area_id(h, group_by)
-        if key is not None:
-            groups.setdefault(key, []).append(h)
+    if group_by not in AREA_EXPR:
+        raise ValueError(f"group_by must be one of {GROUP_BYS}")
+    sql, args = _homes_sql(params, Filters(county=county), AREA_EXPR[group_by],
+                           calib=calibration(conn, params))
+    args["min_homes"] = min_homes
+    rows = conn.execute(f"""
+        SELECT area, COUNT(*) AS homes, SUM(expected_old) AS old_roofs, SUM(p_old IS NOT NULL) AS estimated,
+               SUM(tier = 'hot' AND p_old IS NULL) AS hot,
+               SUM(is_new_build) AS new_builds, SUM(recent_reroof) AS recent_reroofs,
+               SUM(roof_age IS NULL) AS unknown_age, AVG(roof_age) AS avg_age, AVG(score) AS avg_score,
+               SUM(age_is_minimum) AS min_ages, SUM(confidence = 'low') AS low_conf,
+               MIN(lat) AS s, MIN(lon) AS w, MAX(lat) AS n, MAX(lon) AS e,
+               AVG(lat) AS clat, AVG(lon) AS clon,
+               GROUP_CONCAT(DISTINCT zip) AS zips, GROUP_CONCAT(DISTINCT carrier_route) AS routes,
+               GROUP_CONCAT(DISTINCT county) AS counties, GROUP_CONCAT(DISTINCT city) AS cities
+        FROM ({sql}) WHERE area IS NOT NULL
+        GROUP BY area HAVING COUNT(*) >= :min_homes""", args).fetchall()
 
-    eddm_break_even = params.eddm_cost_per_piece / params.addressed_cost_per_piece
+    # Most common neighborhood / city per area, for readable labels.
+    top_names: dict[str, str] = {}
+    if group_by in ("grid", "zip", "carrier_route"):
+        for r in conn.execute(f"""
+                SELECT area, COALESCE(NULLIF(neighborhood, ''), city) AS name, COUNT(*) AS n
+                FROM ({sql}) WHERE area IS NOT NULL AND COALESCE(NULLIF(neighborhood, ''), city) IS NOT NULL
+                GROUP BY area, name ORDER BY area, n DESC""", args):
+            top_names.setdefault(r["area"], r["name"])
+
     areas = []
-    for key, members in groups.items():
-        n = len(members)
-        if n < min_homes:
-            continue
-        ages = [m["roof_age"] for m in members if m["roof_age"] is not None]
-        old = sum(m["is_old"] for m in members)
-        hot = sum(m["tier"] == "hot" for m in members)
-        share = old / n
-        coords = [(m["lat"], m["lon"]) for m in members if m["lat"] is not None]
+    for r in rows:
+        n, old = r["homes"], round(r["old_roofs"] or 0)
+        split = lambda v: sorted(x for x in (v or "").split(",") if x)  # noqa: E731
         if group_by == "grid":
-            bounds = members[0]["grid_bounds"]
-        elif coords:
-            lats, lons = zip(*coords)
-            bounds = [[min(lats), min(lons)], [max(lats), max(lons)]]
+            bounds = cell_bounds(r["area"], params.grid_size_deg)
+            label = top_names.get(r["area"]) or f"Grid near {r['clat']:.4f}, {r['clon']:.4f}" \
+                if r["clat"] is not None else r["area"]
         else:
-            bounds = None
+            bounds = [[r["s"], r["w"]], [r["n"], r["e"]]] if r["s"] is not None else None
+            label = r["area"]
+            if group_by in ("zip", "carrier_route") and top_names.get(r["area"]):
+                label = f"{r['area']} · {top_names[r['area']].title()}"
+            elif group_by == "county":
+                label = r["area"].title()
         eddm_cost = n * params.eddm_cost_per_piece
-        addressed_cost = old * params.addressed_cost_per_piece
-        if old and share >= eddm_break_even:
-            recommendation = "EDDM"
-        elif old and share >= params.targeted_min_old_share:
-            recommendation = "Addressed list"
-        else:
-            recommendation = "Low priority"
-        label = key
-        if group_by == "grid" and coords:
-            label = f"Grid near {bounds[0][0] + params.grid_size_deg / 2:.4f}, {(bounds[0][1] + bounds[1][1]) / 2:.4f}"
         areas.append({
-            "id": key,
+            "id": r["area"],
             "label": label,
             "homes": n,
             "old_roofs": old,
-            "hot": hot,
-            "old_share": round(share, 3),
-            "new_builds": sum(m["is_new_build"] for m in members),
-            "recent_reroofs": sum(m["recent_reroof"] for m in members),
-            "unknown_age": n - len(ages),
-            "median_roof_age": round(statistics.median(ages), 1) if ages else None,
-            "avg_score": round(sum(m["score"] for m in members) / n),
+            "hot": r["hot"] or 0,
+            "old_share": round(old / n, 3),
+            "new_builds": r["new_builds"] or 0,
+            "recent_reroofs": r["recent_reroofs"] or 0,
+            "unknown_age": r["unknown_age"] or 0,
+            # Homes in counties without permit data: their old-roof count is an estimate.
+            "estimated_homes": r["estimated"] or 0,
+            "low_confidence": r["low_conf"] or 0,
+            "avg_roof_age": round(r["avg_age"], 1) if r["avg_age"] is not None else None,
+            "avg_score": round(r["avg_score"] or 0),
             "eddm_cost": round(eddm_cost, 2),
             "eddm_cost_per_old_roof": round(eddm_cost / old, 2) if old else None,
-            "addressed_cost": round(addressed_cost, 2),
-            "recommendation": recommendation,
-            "zips": sorted({m["zip"] for m in members if m["zip"]}),
-            "carrier_routes": sorted({m["carrier_route"] for m in members if m["carrier_route"]}),
-            "neighborhoods": sorted({m["neighborhood"] for m in members if m["neighborhood"]})[:5],
+            "addressed_cost": round(old * params.addressed_cost_per_piece, 2),
+            "recommendation": recommend(old, n, params),
+            "zips": split(r["zips"]),
+            "carrier_routes": split(r["routes"]),
+            "counties": split(r["counties"]),
+            "cities": split(r["cities"])[:5],
             "bounds": bounds,
-            "center": [sum(c[0] for c in coords) / len(coords), sum(c[1] for c in coords) / len(coords)]
-            if coords else None,
+            "center": [r["clat"], r["clon"]] if r["clat"] is not None else None,
         })
-    areas.sort(key=lambda a: (-a["old_share"], -a["old_roofs"], -(a["median_roof_age"] or 0), a["id"]))
+    areas.sort(key=lambda a: (-a["old_share"], -a["old_roofs"], -(a["avg_roof_age"] or 0), a["id"]))
     for rank, a in enumerate(areas, 1):
         a["rank"] = rank
     return areas
 
 
-def filter_leads(homes: list[dict], group_by: str | None = None, area: str | None = None,
-                 min_age: float | None = None, tiers: list[str] | None = None,
-                 exclude_new_builds: bool = True) -> list[dict]:
-    out = []
-    for h in homes:
-        if area and group_by and area_id(h, group_by) != area:
-            continue
-        if min_age is not None and (h["roof_age"] is None or h["roof_age"] < min_age):
-            continue
-        if tiers and h["tier"] not in tiers:
-            continue
-        if exclude_new_builds and h["is_new_build"]:
-            continue
-        out.append(h)
-    out.sort(key=lambda h: (-h["score"], h["address"] or ""))
-    return out
+def summary(conn: sqlite3.Connection, params: Params, county: str | None = None) -> dict:
+    import json
 
-
-def summary(conn: sqlite3.Connection, homes: list[dict], params: Params) -> dict:
     from . import db
 
-    permit_counts = dict(conn.execute("SELECT category, COUNT(*) FROM permits GROUP BY category").fetchall())
-    tiers = {t: 0 for t in TIERS}
-    for h in homes:
-        tiers[h["tier"]] += 1
-    old = sum(h["is_old"] for h in homes)
+    calib = calibration(conn, params)
+    sql, args = _homes_sql(params, Filters(county=county), calib=calib)
+    r = conn.execute(f"""
+        SELECT COUNT(*) AS homes, SUM(NOT from_permits) AS from_records, SUM(lat IS NOT NULL) AS coords,
+               SUM(expected_old) AS old, SUM(is_new_build) AS new_builds, SUM(p_old IS NOT NULL) AS estimated,
+               SUM(tier = 'hot' AND p_old IS NULL) AS hot_verified,
+               SUM(tier = 'hot') AS hot, SUM(tier = 'warm') AS warm, SUM(tier = 'watch') AS watch,
+               SUM(tier = 'newer') AS newer, SUM(tier = 'unknown') AS unknown,
+               SUM(confidence = 'low') AS low_conf
+        FROM ({sql})""", args).fetchone()
+    homes = r["homes"] or 0
+    pwhere, pargs = ("WHERE county = ?", (county,)) if county else ("", ())
+    permit_counts = dict(conn.execute(
+        f"SELECT category, COUNT(*) FROM permits {pwhere} GROUP BY category", pargs).fetchall())
+    counties = [
+        {"id": c["county"], "homes": c["n"]}
+        for c in conn.execute("SELECT county, COUNT(*) AS n FROM properties GROUP BY county ORDER BY county")
+        if c["county"]
+    ]
+    coverage = json.loads(db.get_meta(conn, "coverage") or "{}")
+    for c in counties:
+        c["permits_since"] = coverage.get(c["id"])
     return {
-        "homes": len(homes),
-        "homes_from_assessor": sum(not h["from_permits"] for h in homes),
-        "homes_with_coords": sum(h["lat"] is not None for h in homes),
-        "old_roofs": old,
-        "old_share": round(old / len(homes), 3) if homes else 0,
-        "new_builds": sum(h["is_new_build"] for h in homes),
-        "tiers": tiers,
+        "homes": homes,
+        "homes_from_assessor": r["from_records"] or 0,
+        "homes_with_coords": r["coords"] or 0,
+        "old_roofs": round(r["old"] or 0),
+        "old_share": round((r["old"] or 0) / homes, 3) if homes else 0,
+        "estimated_homes": r["estimated"] or 0,
+        "hot_verified": r["hot_verified"] or 0,
+        "calibration": {"from_counties": calib["covered"], "default": calib["default"],
+                        "by_build_period": [{"built": b, "extra_years": x, "p_old": p}
+                                            for b, x, p in calib["rows"] if x == 0]},
+        "new_builds": r["new_builds"] or 0,
+        "low_confidence": r["low_conf"] or 0,
+        "tiers": {t: r[t] or 0 for t in TIERS},
         "permits": sum(permit_counts.values()),
         "permit_categories": permit_counts,
-        "coverage_start": db.get_meta(conn, "coverage_start"),
+        "coverage": coverage,
+        "coverage_start": coverage.get(county) if county else db.get_meta(conn, "coverage_start"),
+        "counties": counties,
         "analyzed_at": db.get_meta(conn, "analyzed_at"),
         "params": {
             "old_roof_years": params.old_roof_years,
+            "material_extra_years": params.material_extra_years,
             "eddm_cost_per_piece": params.eddm_cost_per_piece,
             "addressed_cost_per_piece": params.addressed_cost_per_piece,
             "eddm_break_even_share": round(params.eddm_cost_per_piece / params.addressed_cost_per_piece, 3),
+            "new_construction_years": params.new_construction_years,
             "today": params.today.isoformat(),
         },
     }

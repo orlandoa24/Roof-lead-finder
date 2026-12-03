@@ -53,6 +53,15 @@ class Settings:
     # a roof at least (today - this date) years old, unless it was built later.
     permit_coverage_start: str | None = None
 
+    # Per-county override of the above, e.g. {"manatee": "1993-01-01"}.
+    # Set a county to null to ignore its permits for age estimates.
+    permit_coverage: dict = field(default_factory=dict)
+
+    # Extra years of life for longer-lasting roof materials. A tile roof is
+    # "old" at old_roof_years + 10, metal at + 15. Shingle, flat and unknown
+    # roofs use old_roof_years as is.
+    material_extra_years: dict = field(default_factory=lambda: {"tile": 10, "metal": 15})
+
     # "Today" for age calculations (ISO date). Leave empty to use the real date.
     as_of: str | None = None
 

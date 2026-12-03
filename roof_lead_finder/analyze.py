@@ -8,41 +8,69 @@ How a roof's age is estimated, best evidence first:
 3. Built before permit records begin, -> at least (today - records start) years old.
    and no reroof permit since            Shown as a minimum age (medium)
 4. No year built, no reroof permit    -> at least (today - records start) (low)
-5. No permit data at all              -> house age, i.e. assumes original roof (low)
+5. No permit data for the county      -> house age, i.e. assumes original roof (low)
+
+Permit coverage is per county: a county with no permit data imported falls
+under rule 5 even when other counties have permits.
 
 Unpermitted reroofs happen, so even "high" confidence is an estimate.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import time
 from collections import defaultdict
 from datetime import date
 
 from . import db
 from .classify import NEW_CONSTRUCTION, ROOF_REPAIR, ROOF_REPLACEMENT
 from .config import Settings
+from .leads import grid_cell
 
 RELEVANT = (ROOF_REPLACEMENT, ROOF_REPAIR, NEW_CONSTRUCTION)
 
 
-def coverage_start(conn: sqlite3.Connection, settings: Settings) -> date | None:
-    """First date the permit records reliably cover.
+def coverage_starts(conn: sqlite3.Connection, settings: Settings) -> dict[str, date]:
+    """First date each county's permit records reliably cover.
 
-    Uses the configured date if set; otherwise the 0.1st percentile of issue
-    dates, so a handful of mis-keyed ancient dates do not skew it.
+    Permit coverage is tracked per county because each county (and often each
+    city) keeps its own records: Manatee permits say nothing about whether a
+    Sarasota home was reroofed. A county with no permits gets no entry.
+
+    Uses configured dates where set (``permit_coverage`` per county, or
+    ``permit_coverage_start`` for all); otherwise the 0.1st percentile of
+    issue dates, so a few mis-keyed ancient dates do not skew it.
     """
+    starts: dict[str, date] = {}
+    counties = [r[0] for r in conn.execute(
+        "SELECT DISTINCT county FROM permits WHERE issue_date IS NOT NULL")]
+    for county in counties:
+        # What matters is when reroofs start showing up, so use reroof permits
+        # when the county has enough of them; otherwise all permits.
+        for where in ("AND category = 'roof_replacement'", ""):
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM permits WHERE issue_date IS NOT NULL AND county = ? {where}",
+                (county,),
+            ).fetchone()[0]
+            if total >= 50 or (where == "" and total):
+                break
+        row = conn.execute(
+            f"SELECT issue_date FROM permits WHERE issue_date IS NOT NULL AND county = ? {where} "
+            "ORDER BY issue_date LIMIT 1 OFFSET ?",
+            (county, int(total * 0.001)),
+        ).fetchone()
+        starts[county] = date.fromisoformat(row[0])
     if settings.permit_coverage_start:
-        return date.fromisoformat(settings.permit_coverage_start)
-    total = conn.execute("SELECT COUNT(*) FROM permits WHERE issue_date IS NOT NULL").fetchone()[0]
-    if not total:
-        return None
-    offset = int(total * 0.001)
-    row = conn.execute(
-        "SELECT issue_date FROM permits WHERE issue_date IS NOT NULL ORDER BY issue_date LIMIT 1 OFFSET ?",
-        (offset,),
-    ).fetchone()
-    return date.fromisoformat(row[0]) if row else None
+        configured = date.fromisoformat(settings.permit_coverage_start)
+        starts = {c: configured for c in starts} or {"": configured}
+    for county, value in (settings.permit_coverage or {}).items():
+        if value:
+            starts[county] = date.fromisoformat(value)
+        else:
+            starts.pop(county, None)
+    return starts
 
 
 def _years_between(start: date, end: date) -> float:
@@ -50,25 +78,48 @@ def _years_between(start: date, end: date) -> float:
 
 
 def match_permits(conn: sqlite3.Connection, settings: Settings) -> dict:
-    """Link roof and new-construction permits to properties by address."""
+    """Link roof and new-construction permits to homes.
+
+    By parcel ID when the permit has one and the county's homes have them;
+    otherwise by normalized address within the same county.
+    """
     conn.execute("UPDATE permits SET property_id = NULL")
     conn.execute("DELETE FROM roof_estimates")
     conn.execute("DELETE FROM properties WHERE from_permits = 1")
 
-    index: dict[str, list[tuple[int, str]]] = defaultdict(list)
-    for row in conn.execute("SELECT id, address_key, zip FROM properties"):
-        index[row["address_key"]].append((row["id"], row["zip"]))
+    by_address: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
+    by_parcel: dict[tuple[str, str], int] = {}
+    counties_with_parcels: set[str] = set()
+    counties_with_homes: set[str] = set()
+    for row in conn.execute("SELECT id, address_key, zip, county, parcel_id FROM properties"):
+        by_address[(row["county"], row["address_key"])].append((row["id"], row["zip"]))
+        counties_with_homes.add(row["county"])
+        if row["parcel_id"]:
+            by_parcel[(row["county"], row["parcel_id"])] = row["id"]
+            counties_with_parcels.add(row["county"])
 
-    stats = {"matched": 0, "created": 0, "ambiguous": 0, "unmatched": 0}
+    stats = {"matched": 0, "matched_by_parcel": 0, "created": 0, "ambiguous": 0, "unmatched": 0}
     placeholders = ",".join("?" * len(RELEVANT))
     permits = conn.execute(
-        f"SELECT id, address, address_key, zip, city, state, lat, lon, category FROM permits "
-        f"WHERE category IN ({placeholders}) ORDER BY issue_date",
+        f"SELECT id, address, address_key, zip, city, state, lat, lon, category, county, parcel_id "
+        f"FROM permits WHERE category IN ({placeholders}) ORDER BY issue_date",
         RELEVANT,
     ).fetchall()
     updates = []
     for p in permits:
-        candidates = index.get(p["address_key"], [])
+        county = p["county"]
+        if p["parcel_id"] and county in counties_with_parcels:
+            match = by_parcel.get((county, p["parcel_id"]))
+            if match is None:
+                # A parcel we did not import (condo, commercial, ...): not a lead.
+                stats["unmatched"] += 1
+                continue
+            stats["matched"] += 1
+            stats["matched_by_parcel"] += 1
+            updates.append((match, p["id"]))
+            continue
+
+        candidates = by_address.get((county, p["address_key"]), [])
         match = None
         if p["zip"]:
             same_zip = [c for c in candidates if c[1] == p["zip"]]
@@ -82,16 +133,20 @@ def match_permits(conn: sqlite3.Connection, settings: Settings) -> dict:
             stats["ambiguous"] += 1
             continue
         if match is None:
-            if not (settings.create_properties_from_permits and p["category"] != ROOF_REPAIR):
+            # Only build homes from permits where there are no property records:
+            # otherwise an unmatched permit is for a parcel we chose to leave out.
+            if (not settings.create_properties_from_permits or p["category"] == ROOF_REPAIR
+                    or county in counties_with_homes):
                 stats["unmatched"] += 1
                 continue
             cur = conn.execute(
-                "INSERT INTO properties (address_key, zip, address, city, state, lat, lon, from_permits) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
-                (p["address_key"], p["zip"], p["address"], p["city"], p["state"], p["lat"], p["lon"]),
+                "INSERT INTO properties (address_key, zip, address, city, state, lat, lon, county, "
+                "parcel_id, from_permits) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                (p["address_key"], p["zip"], p["address"], p["city"], p["state"], p["lat"], p["lon"],
+                 county, p["parcel_id"]),
             )
             match = cur.lastrowid
-            index[p["address_key"]].append((match, p["zip"]))
+            by_address[(county, p["address_key"])].append((match, p["zip"]))
             stats["created"] += 1
         else:
             stats["matched"] += 1
@@ -146,7 +201,7 @@ def estimate_roof(year_built: int | None, last_roof: date | None, built_permit: 
 def analyze(conn: sqlite3.Connection, settings: Settings) -> dict:
     """Rebuild permit matches and roof estimates. Run after every import."""
     match_stats = match_permits(conn, settings)
-    start = coverage_start(conn, settings)
+    starts = coverage_starts(conn, settings)
     today = settings.today
 
     roof_dates: dict[int, list[str]] = defaultdict(list)
@@ -162,24 +217,30 @@ def analyze(conn: sqlite3.Connection, settings: Settings) -> dict:
             built_dates[row["property_id"]] = min(prev, row["issue_date"]) if prev else row["issue_date"]
 
     rows, built_updates = [], []
-    for prop in conn.execute("SELECT id, year_built FROM properties"):
+    for prop in conn.execute("SELECT id, year_built, county, lat, lon FROM properties"):
         pid = prop["id"]
         dates = roof_dates.get(pid, [])
         last_roof = date.fromisoformat(max(dates)) if dates else None
         built_permit = date.fromisoformat(built_dates[pid]) if pid in built_dates else None
-        est = estimate_roof(prop["year_built"], last_roof, built_permit, start, today)
+        est = estimate_roof(prop["year_built"], last_roof, built_permit, starts.get(prop["county"]), today)
         if prop["year_built"] is None and built_permit is not None:
             built_updates.append((built_permit.year, pid))
+        cell = grid_cell(prop["lat"], prop["lon"], settings.grid_size_deg)[0] if prop["lat"] is not None else None
         rows.append((pid, last_roof.isoformat() if last_roof else None, est["roof_year"],
                      est["roof_age"], est["age_is_minimum"], est["confidence"], est["basis"],
-                     len(dates)))
+                     len(dates), cell))
     conn.executemany(
         "INSERT INTO roof_estimates (property_id, last_roof_date, roof_year, roof_age, "
-        "age_is_minimum, confidence, basis, roof_permits) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "age_is_minimum, confidence, basis, roof_permits, grid_cell) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
     conn.executemany("UPDATE properties SET year_built = ? WHERE id = ?", built_updates)
-    db.set_meta(conn, "coverage_start", start.isoformat() if start else None)
+    coverage = {county: start.isoformat() for county, start in starts.items()}
+    db.set_meta(conn, "coverage", json.dumps(coverage))
+    db.set_meta(conn, "coverage_start", min(coverage.values()) if coverage else None)
     db.set_meta(conn, "analyzed_at", today.isoformat())
+    db.set_meta(conn, "analysis_id", str(time.time_ns()))  # changes on every run; keys caches
+    db.set_meta(conn, "grid_size_deg", str(settings.grid_size_deg))
     conn.commit()
-    return {**match_stats, "properties": len(rows), "coverage_start": start.isoformat() if start else None}
+    return {**match_stats, "properties": len(rows), "coverage": coverage,
+            "coverage_start": min(coverage.values()) if coverage else None}

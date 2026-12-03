@@ -11,8 +11,8 @@ new construction or streets that were just reroofed.
 - **Imports public data:** county assessor/parcel records (every home, plus year built) and
   city building permits (reroofs, new construction). It reads CSV exports, or pulls
   straight from Socrata and ArcGIS open-data portals, which most US cities and counties use.
-- **Classifies permits:** reroof vs. roof repair vs. new home vs. other. Rooftop solar
-  and HVAC permits mention "roof" but don't count as a reroof.
+- **Classifies permits:** reroof vs. roof repair vs. new home vs. other. Rooftop solar,
+  HVAC, screen rooms, pool cages and lanais mention "roof" but don't count as a reroof.
 - **Estimates each roof's age** and says how it got the number (see below).
 - **Ranks areas for mailing** by map grid, ZIP, subdivision, or USPS carrier route:
   share of homes with old roofs, new builds, recent reroofs, and cost per old-roof
@@ -40,6 +40,54 @@ python -m roof_lead_finder serve
 Open http://127.0.0.1:8000. The demo is a fictional city with six neighborhoods
 from different building eras, including a 1970s subdivision, a hail-damaged area
 that was mostly reroofed in 2021, and a brand-new subdivision.
+
+## Florida: Sarasota and surrounding counties
+
+One command downloads and loads Sarasota, Manatee, Charlotte and DeSoto counties
+(about 400,000 single-family homes):
+
+```bash
+python -m roof_lead_finder florida
+```
+
+```bash
+python -m roof_lead_finder serve
+```
+
+It downloads about 600 MB into `data/raw/` the first time (re-runs reuse the files)
+and takes a few minutes. Other Florida counties: `--counties sarasota,manatee,lee`
+(Lee, Hillsborough, Pinellas and Hardee are built in). Add `--include-mobile-homes`
+to include mobile homes.
+
+| Source | What it supplies |
+|---|---|
+| [Florida Dept. of Revenue data portal](https://floridarevenue.com/property/dataportal/) | Every parcel in the state: use code (single-family), year built, site address, owner name and mailing address, plus parcel maps for coordinates |
+| [Manatee County Property Appraiser](https://www.manateepao.gov/) | Building permits back to 1991, and subdivision names |
+| [Sarasota County Property Appraiser](https://www.sc-pa.com/downloads/download-data/) | Roof material (shingle / tile / metal) and neighborhood names |
+
+The first run writes Florida defaults to `config.json`: a roof counts as **old at 15
+years** (when most Florida insurers start asking for a roof inspection or
+replacement), tile at 25 and metal at 30. Change them there or in the dashboard.
+
+### Counties without permit data
+
+Only Manatee publishes its permit history in bulk. For Sarasota, Charlotte and DeSoto
+the tool can't see who already reroofed, so it uses Manatee as a guide: for each home,
+the **chance its roof is old** is the share of Manatee homes from the same 5-year build
+period (and roof material) whose roof is old. In Manatee, over 90% of homes built
+before 2000 have been reroofed, while most homes built 2005-2012 still have their
+original roof, and those are now past 15 years. Area counts in these counties are
+expected values, shown with "~", and the leads table shows each home's chance.
+
+To get real permit data for those counties, send a Florida public-records request
+(Chapter 119) to each building department asking for a CSV of all residential roofing
+permits since 1995 with parcel ID, address, permit type, description, status and
+issue date: Sarasota County, City of Sarasota, North Port, Venice, Charlotte County,
+Punta Gorda and DeSoto County. Then import each file:
+
+```bash
+python -m roof_lead_finder import-permits sarasota_roofs.csv --county sarasota
+```
 
 ## Getting real data
 
@@ -127,12 +175,13 @@ Best evidence first:
 | Built after permit records begin, no reroof permit | Years since built (original roof) | High |
 | Built before records begin, no reroof permit | **At least** years since records begin, shown as "≥ 26" | Medium |
 | Year built unknown, no reroof permit | At least years since records begin | Low |
-| No permit data imported at all | Years since built (assumes original roof) | Low |
+| County has no permit data | Years since built, plus a **chance the roof is old** learned from counties that do (see Florida above) | Low |
 
 "Records begin" is detected from the permit data, ignoring a few mis-keyed ancient
 dates. If you know the real start date, set `permit_coverage_start` in `config.json`.
 
-Tiers, relative to your **old roof** threshold (default 18 years, adjustable in the dashboard):
+Tiers, relative to your **old roof** threshold (default 18 years, 15 with the Florida
+defaults; tile and metal roofs get extra years via `material_extra_years`):
 **Hot** = 5+ years past it, **Old roof** = past it, **Getting close** = within 3 years,
 **Newer roof**, **Unknown**. Homes built in the last 10 years are left out of mailing lists.
 
@@ -166,14 +215,15 @@ Workflow:
 
 ```text
 python -m roof_lead_finder demo                 # load the fictional demo city (replaces data)
+python -m roof_lead_finder florida [--counties sarasota,manatee,charlotte,desoto]
 python -m roof_lead_finder import-properties F  # import assessor / parcel CSV
-python -m roof_lead_finder import-permits F     # import building-permit CSV
+python -m roof_lead_finder import-permits F [--county sarasota]  # import building-permit CSV
 python -m roof_lead_finder fetch-socrata DOMAIN DATASET [--kind properties] [--where SOQL]
 python -m roof_lead_finder fetch-arcgis LAYER_URL [--kind properties] [--where SQL]
 python -m roof_lead_finder geocode [--city C --state S]
 python -m roof_lead_finder analyze              # rebuild roof estimates (imports do this)
-python -m roof_lead_finder areas --group-by neighborhood --min-homes 25 [--csv out.csv]
-python -m roof_lead_finder leads --out leads.csv [--group-by zip --area 75001] [--old-years 20]
+python -m roof_lead_finder areas --group-by neighborhood --min-homes 25 [--county sarasota] [--csv out.csv]
+python -m roof_lead_finder leads --out leads.csv [--county sarasota] [--group-by zip --area 34232]
 python -m roof_lead_finder serve [--port 8000]
 python -m roof_lead_finder reset                # delete all data
 ```
@@ -197,4 +247,4 @@ python -m pytest
 Code layout: `roof_lead_finder/` has `normalize.py` (address matching), `classify.py`
 (permit types), `ingest.py` (CSV/API import), `analyze.py` (roof age),
 `leads.py` (scoring and area ranking), `export.py`, `api.py` (web server), and
-`sources/` (Socrata, ArcGIS, Census geocoder). The dashboard is in `web/`.
+`sources/` (Florida counties, Socrata, ArcGIS, Census geocoder). The dashboard is in `web/`.

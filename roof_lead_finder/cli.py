@@ -169,9 +169,13 @@ def main(argv: list[str] | None = None) -> None:
             settings = load_settings(cfg)
         raw = Path(args.raw_dir) if args.raw_dir else PROJECT_ROOT / "data" / "raw"
         counties = [c.strip().lower() for c in args.counties.split(",") if c.strip()]
+        print("Downloading and loading county data. This takes 5-15 minutes the first time.",
+              file=sys.stderr, flush=True)
         _print(florida.load_counties(conn, counties, raw, download=not args.no_download,
                                      include_mobile_homes=args.include_mobile_homes))
+        print("Estimating roof ages...", file=sys.stderr, flush=True)
         _print({"analysis": analyze(conn, settings)})
+        print("Done. Start the portal with: python3 -m roof_lead_finder serve", file=sys.stderr)
     elif args.cmd == "analyze":
         _print(analyze(conn, settings))
     elif args.cmd == "areas":

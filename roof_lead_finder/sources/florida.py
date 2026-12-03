@@ -25,6 +25,7 @@ import io
 import re
 import sqlite3
 import struct
+import sys
 import urllib.parse
 import zipfile
 from collections.abc import Iterator
@@ -121,16 +122,27 @@ def find_dor_files(county: str) -> dict[str, str]:
 
 def download(url: str, dest: Path, refresh: bool = False) -> Path:
     if dest.exists() and dest.stat().st_size > 0 and not refresh:
+        _say(f"  already downloaded: {dest.name}")
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     with session().get(url, stream=True, timeout=600) as resp:
         resp.raise_for_status()
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
         with tmp.open("wb") as fh:
             for chunk in resp.iter_content(1 << 20):
                 fh.write(chunk)
+                done += len(chunk)
+                size = f"{done / 1e6:,.0f} MB" + (f" of {total / 1e6:,.0f} MB" if total else "")
+                print(f"\r  downloading {dest.name}: {size}   ", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr, flush=True)
     tmp.replace(dest)
     return dest
+
+
+def _say(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
 
 
 def fetch_county(county: str, raw: Path) -> dict[str, Path]:
@@ -343,11 +355,14 @@ def load_counties(conn: sqlite3.Connection, counties: list[str], raw: Path, down
     use_codes = SINGLE_FAMILY | (MOBILE_HOME if include_mobile_homes else set())
     report = {}
     for county in counties:
+        _say(f"{COUNTIES[county]['name']} County:")
         files = fetch_county(county, raw) if download else existing_files(county, raw)
         if "nal" not in files:
             raise SystemExit(f"No downloaded tax roll for {county} in {raw / county}")
+        _say("  loading homes...")
         result = {"homes": import_properties(conn, nal_homes(county, files, use_codes), county=county)["stats"]}
         if "permits" in files and county == "manatee":
+            _say("  loading permits...")
             result["permits"] = import_permits(
                 conn, manatee_permits(files["permits"]), source="manatee-pao", county=county,
                 categorize=manatee_category, keep={ROOF_REPLACEMENT, ROOF_REPAIR, NEW_CONSTRUCTION},
